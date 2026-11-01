@@ -9,7 +9,8 @@ on:
   workflow_dispatch:
   # Sundays 03:00 UTC: refresh base image and package layers.
   schedule:
-    - cron: "0 3 * * 0"
+  - cron: '22 3 * * 0'
+    timezone: 'Europe/Stockholm'
 
 permissions:
   contents: read

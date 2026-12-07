@@ -16,36 +16,43 @@ if [[ "$(docker compose -f "$COMPOSE" config --images | wc -l)" -ne 1 ]]; then e
 
 IMAGE="$(docker compose -f "$COMPOSE" config --images | head -n 1)"
 printf 'Updating PackMount from %s\n' "$IMAGE"
+OLD_ID=$(docker compose -f "$COMPOSE" images -q packmount | head -n1)
+[[ -n "$OLD_ID" ]] || { echo 'No existing image for rollback' >&2; exit 1; }
+ROLLBACK_TAG="packmount:rollback-$(date +%Y%m%d-%H%M%S)"
+docker tag "$OLD_ID" "$ROLLBACK_TAG"
 # Pull first. Failure leaves the old container running.
 docker compose -f "$COMPOSE" pull
 
 # Stop cleanly before snapshotting SQLite, session keys and encrypted credentials.
 docker compose -f "$COMPOSE" down
+umask 077
 mkdir -p "$BACKUP_DIR"
 BACKUP="$BACKUP_DIR/config-$(date +%Y%m%d-%H%M%S).tar.gz"
 tar -czf "$BACKUP" -C "$ROOT" config
 chmod 600 "$BACKUP"
 echo "Backup saved: $BACKUP"
 
+rollback() {
+  echo 'Update failed; restoring previous image and config.' >&2
+  docker compose -f "$COMPOSE" down
+  mv config "config.failed-$(date +%Y%m%d-%H%M%S)"
+  tar -xzf "$BACKUP" -C "$ROOT"
+  docker tag "$ROLLBACK_TAG" "$IMAGE"
+  docker compose -f "$COMPOSE" up -d --no-build --pull never
+}
 if ! docker compose -f "$COMPOSE" up -d --no-build; then
-  echo 'ERROR: container start failed; backup retained. Manual rollback may be required.' >&2
-  exit 1
+  rollback; exit 1
 fi
-
 HEALTH_OK=0
-for i in $(seq 1 30); do
+for i in $(seq 1 "${PACKMOUNT_UPDATE_HEALTH_ATTEMPTS:-180}"); do
   if docker compose -f "$COMPOSE" exec -T packmount /usr/local/bin/healthcheck.sh >/dev/null 2>&1; then
-    HEALTH_OK=1
-    break
+    HEALTH_OK=1; break
   fi
   sleep 2
 done
-
 if [[ "$HEALTH_OK" -ne 1 ]]; then
-  echo 'ERROR: container failed health check; no automatic rollback attempted.' >&2
-  docker compose -f "$COMPOSE" ps >&2 || true
   docker compose -f "$COMPOSE" logs --tail=60 packmount >&2 || true
-  exit 1
+  rollback; exit 1
 fi
 
 echo 'PackMount update completed. Verify FUSE mounts, Samba and NFS from clients.'

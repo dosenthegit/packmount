@@ -82,8 +82,26 @@ The `rshared` host mount setup must be in place before startup and persist after
 
 ## Easier image-based updates
 
-After the initial published-image installation, run `./scripts/update.sh` from the repository directory in a maintenance window. It pulls the configured `PACKMOUNT_IMAGE`, stops the service, backs up `config/` and starts the new image, then checks the internal API healthcheck. The script does not update itself: use `git pull --ff-only` to fetch updated scripts/docs, after reviewing changes. It does not preserve a copy of the previous image tag for automatic rollback, and a healthy API does not guarantee that rar2fs, SMB or NFS are functioning.
+After the initial published-image installation, run `bash scripts/update.sh` from the repository directory in a maintenance window. It pulls the configured `PACKMOUNT_IMAGE`, stops the service, backs up `config/` and starts the new image, then checks the internal API healthcheck. The script does not update itself: use `git pull --ff-only` to fetch updated scripts/docs, after reviewing changes. It retains the prior image and attempts rollback using the configuration backup if startup or the service health check fails. Verify the rollback and client access manually; the service check does not guarantee remote filesystem access.
 
 **Manual rollback:** stop the service, restore a known previous immutable image tag (or digest) in `.env`, then start it again. Restore the `config/` backup only if required and only while the container is down. Verify mount propagation and clients after every upgrade.
 
 **Unattended upgrades:** not recommended by default for a privileged filesystem service. If necessary, schedule `scripts/update.sh` during a known maintenance window with systemd, with monitoring and a tested rollback plan, rather than updating at an arbitrary time.
+
+## Version 1.4 migration
+
+Existing databases are migrated in place. NFS shares receive persistent fsids; clients may need to remount after the first upgrade. New mounts/shares default to read-only; existing permissions are preserved. The default local root is now `/data`. Configure extra trusted roots explicitly if needed. Stop disables recovery for the mount until Start is selected.
+
+Use `bash scripts/backup.sh backup` or `bash scripts/backup.sh restore ARCHIVE` for offline configuration backup and restore. For a source deployment set `PACKMOUNT_COMPOSE_FILE=docker-compose.yml` in the shell. Backups contain secrets; keep them private.
+
+Before production use test local and remote FUSE mounts, CIFS read-only, NFS exports, service-disable settings, connection loss/recovery, busy unmount, host reboot and rollback on a spare host.
+
+## Version 1.5 administration
+
+Upgrade in a maintenance window and retain the original `.env`, configuration directory and bind paths. The database is migrated in place. Back up the entire stopped configuration directory before upgrading; an older application may not understand the migrated database.
+
+The GUI backup is a logical configuration snapshot, separate from the CLI full configuration archive. It includes mount/share records, saved settings and the credential key, but not logs, archive data, host environment or bootstrap secrets. Password-protected backups use authenticated encryption. Keep unencrypted snapshots private. The application retains five private automatic snapshots under `config/backups/`. Restoring interrupts mounts and invalidates web sessions; use a trusted backup and verify settings, credentials and client access afterwards. A restored active configuration can require time to remount. If rollback cannot restore services, retain the previous backup and inspect diagnostics.
+
+Use Mounts to start, stop, restart, edit or clone configurations; group operations report individual results. An active edit may disconnect clients. A failed operation does not guarantee a kernel-stuck filesystem can be unmounted. Do not remove mount directories or force unmounts without checking host mount propagation. Stop the container gracefully and inspect the host mount table before maintenance. RAR validation tests the source archive with UnRAR and may take time or fail for password-protected archives.
+
+Settings offers diagnostics and an explicit update check against public GitHub tags; it does not install updates. Some server checks depend on host kernel features and permissions. Confirm real client reads, NFS re-export, SMB session reporting and recovery after a network interruption before deployment.

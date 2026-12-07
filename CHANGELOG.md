@@ -1,3 +1,24 @@
+## 1.5.0 - Administration and mount reliability
+
+- Separate Overview, Mounts, Shares, Settings and Logs pages; light, dark and system themes.
+- Persistent administration settings, web password changes, SMB credentials, service controls and webhook testing.
+- Full mount editing, restart, cloning, groups, bulk actions, startup delay, timeout, retry limits and validated options.
+- Bounded filesystem access probes, capacity, uptime and recovery states; preserve manual stops.
+- Observed SMB/NFS export status, SMB sessions/open files, protocol controls and client restrictions.
+- Searchable logs, CSV export and confirmed clearing; read-only monitoring token.
+- Configuration snapshots, password-protected GUI backup/restore, rollback, diagnostics, RAR checks and manual update check.
+- Automatic database migration, graceful shutdown, refreshed documentation and interface screenshot.
+- Linux integration testing with actual FUSE/SMB/NFS remains required before production deployment.
+
+## 1.4.0 - Stability and mount management
+
+- Mount lifecycle checks, share suspension, recovery retry and persistent NFS IDs.
+- Read-only defaults, login throttling, path restrictions and bounded logs.
+- Edit mount/share settings, test source, top-level preview and connection addresses.
+- Service diagnostics, authenticated monitoring endpoint, backup/restore scripts and update rollback.
+- Verify gate, multi-stage build and concise documentation.
+- Production FUSE/SMB/NFS integration testing remains required.
+
 ## Automated weekly Docker rebuild (2026-10-27)
 
 - Schedule GitHub Actions publication for Sundays at 03:00 UTC.

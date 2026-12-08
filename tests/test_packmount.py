@@ -104,6 +104,46 @@ class PackMountTests(unittest.TestCase):
                 response=client.post('/api/mounts/bulk',json={'action':'start','group':'Media'})
                 self.assertEqual(response.status_code,200,response.text)
                 self.assertEqual(start.call_count,2)
+
+    def test_frontend_status_and_logout_ui(self):
+        html=(Path(__file__).resolve().parents[1]/'backend'/'static'/'index.html').read_text(encoding='utf-8')
+        self.assertIn('System Status', html)
+        self.assertIn('id="systemStatusBtn"', html)
+        self.assertIn('id="logoutBtn"', html)
+        self.assertNotIn('id="sideHealth"', html)
+        self.assertNotIn('Docker: Active', html)
+
+    def test_observed_mount_status(self):
+        mid=str(uuid.uuid4())
+        payload=app.MountCreate(source_type='smb',source_path='//nas/share',mount_to=str(app.MOUNT_ROOT/'a'),mount_name='A')
+        record=app.build_mount_record(payload,mid);record.update(status='Mounted',health='OK',checked_at=app.now_iso(),desired_running=1)
+        with app.db() as c: app.insert_record(c,'mounts',record)
+        def status(dest,source):
+            with patch.object(app,'mount_type',side_effect=lambda path:dest if str(path)==record['mount_to'] else source):
+                return app.get_serialized_mount(mid)['status']
+        self.assertEqual(status('fuse.rar2fs','cifs'),'Mounted')
+        self.assertEqual(status('fuse.rar2fs',''),'Unreachable')
+        self.assertEqual(status('','cifs'),'Unreachable')
+        with app.db() as c: c.execute("UPDATE mounts SET checked_at='2000-01-01T00:00:00+00:00' WHERE id=?",(mid,))
+        self.assertEqual(status('fuse.rar2fs','cifs'),'Checking')
+        with app.db() as c: c.execute("UPDATE mounts SET status='Stopped',desired_running=0 WHERE id=?",(mid,))
+        self.assertEqual(status('',''),'Stopped')
+        self.assertEqual(status('fuse.rar2fs','cifs'),'Error')
+
+    def test_remote_browse_requires_session_and_accepts_space(self):
+        from fastapi.testclient import TestClient
+        payload={'source_type':'smb','source_path':'//nas','username':'reader','password':'secret-value'}
+        result={'entries':[{'name':'Media Files','path':'//nas/Media Files'}],'server':'nas','checked':1,'warnings':[]}
+        with TestClient(app.app) as client:
+            self.assertEqual(client.post('/api/remote-browse',json=payload).status_code,401)
+            self.assertEqual(client.post('/api/login',json={'username':'admin','password':'test-password-not-default'}).status_code,200)
+            with patch.object(app,'discover',return_value=result) as discover:
+                self.assertEqual(client.post('/api/remote-browse',json=payload).json(),result)
+                self.assertEqual(discover.call_args.args[3],'secret-value')
+                self.assertNotIn('secret-value',str(client.post('/api/remote-browse',json={**payload,'source_type':'invalid'}).json()))
+                self.assertEqual(discover.call_count,1)
+            self.assertEqual(app.normalize_smb_path('//nas/Media Files'),'//nas/Media Files')
+
     def test_archive_path_and_diagnostics(self):
         with patch.object(app,'get_mount_record',return_value={'mount_to':'/test','source_type':'local','source_path':'/test'}),patch.object(app,'mount_available',return_value=True):
             with self.assertRaises(HTTPException): app.validate_archive('abc',app.ArchiveRequest(archive='../secret.rar'),'admin')

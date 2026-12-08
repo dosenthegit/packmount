@@ -1,3 +1,19 @@
+# Changelog
+
+## 1.5.2 - Source discovery and status accuracy
+
+- Browse SMB disk shares using entered credentials and verify directory access before offering a source.
+- Browse NFS exports using read-only probes in private mount namespaces, with NFSv4 pseudo-root fallback when exports are not advertised.
+- Correct mount status for missing filesystems, stale health checks and incomplete stops.
+- Color activity by severity and confirmed success; log successful mounting only after the access probe passes.
+- Version static asset URLs to prevent stale browser UI after upgrades.
+
+## 1.5.1 - Interface cleanup
+
+- Single clickable System Status indicator in the header, linked to Settings and colored by observed health.
+- Sign-out icon with accessible label; no decorative window controls or duplicate sidebar status.
+- Refresh the README screenshot and document status navigation.
+
 ## 1.5.0 - Administration and mount reliability
 
 - Separate Overview, Mounts, Shares, Settings and Logs pages; light, dark and system themes.
@@ -43,7 +59,6 @@
 - Replace placeholder clone URL with the PackMount repository URL and document reliable bind-mount propagation and binary-image deployment.
 - Note that runtime SMB, NFS and FUSE integration still requires validation on a real Linux Docker host.
 
-# Changelog
 
 ## 1.3.0 - 2026-10-22
 

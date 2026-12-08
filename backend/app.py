@@ -28,8 +28,10 @@ from typing import Any, Dict, List, Optional
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse
+from remote_browser import discover
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 from itsdangerous import BadSignature, SignatureExpired, URLSafeTimedSerializer
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -314,7 +316,7 @@ def assert_allowed_local_path(path: Path) -> None:
 
 def normalize_smb_path(value: str) -> str:
     value = value.strip().replace("\\", "/")
-    if not re.fullmatch(r"//[^/\s,=]+/[^/\s,=]+(?:/[^\s]*)?", value) or any(c in value for c in "\r\n\x00"):
+    if not re.fullmatch(r"//[^/\s,=]+/[^/,=]+(?:/[^\r\n]*)?", value) or any(ord(c)<32 or ord(c)==127 for c in value) or any(part in ("", ".", "..") for part in value[2:].split("/")):
         raise HTTPException(status_code=400, detail="SMB source must look like //server/share or //server/share/path")
     return value
 
@@ -346,19 +348,40 @@ def serialize_mount(row: sqlite3.Row) -> Dict[str, Any]:
     item['has_password'] = bool(row['source_password_enc'])
     mounted = rar_mounted(Path(item['mount_to']))
     item['mounted'] = mounted
+    source_type = item['source_type']
+    remote_fs = mount_type(remote_mount_path(item['id'])) if source_type != 'local' else ''
+    expected = {'cifs', 'smb3'} if source_type == 'smb' else {'nfs', 'nfs4'}
+    desired = bool(item.get('desired_running'))
     if item['status'] in {'Mounting','Reconnecting','Stopping'}:
         pass
-    elif mounted and item['status']=='Error' and item.get('last_error'):
+    elif not desired:
+        if mounted or remote_fs:
+            item['status'] = 'Error'
+            item['last_error'] = item.get('last_error') or 'Filesystem remains mounted after stop'
+        elif item['status'] != 'Error':
+            item['status'] = 'Stopped'
+    elif item['status'] in {'Error','Retry limit reached'}:
         pass
-    elif mounted and not item.get('desired_running'):
-        item['status'] = 'Error' if item.get('last_error') else 'Stopped'
-    elif mounted and item.get('health') == 'Unreachable':
-        if item['status'] != 'Retry limit reached':
-            item['status'] = 'Unreachable'
+    elif mounted and source_type != 'local' and remote_fs not in expected:
+        item['status'] = 'Unreachable'
+        item['health'] = 'Unreachable'
+        item['last_error'] = 'Remote source mount is missing or has an unexpected filesystem'
     elif mounted:
-        item['status'] = 'Mounted' if item.get('health') == 'OK' else 'Checking'
-    elif item.get('status') in {'Mounted','Checking','Unreachable'}:
-        item['status'] = 'Error' if item.get('desired_running') else 'Stopped'
+        if item.get('health') == 'Unreachable':
+            item['status'] = 'Unreachable'
+        else:
+            try:
+                age = time.time() - datetime.fromisoformat(item['checked_at']).timestamp()
+            except (TypeError, ValueError):
+                age = float('inf')
+            fresh = item.get('health') == 'OK' and age <= max(45, min(RETRY,30)+PROBE_TIMEOUT+10)
+            item['status'] = 'Mounted' if fresh else 'Checking'
+            if not fresh:
+                item['health'] = 'Unknown'
+    elif item['status'] not in {'Waiting','Created'}:
+        item['status'] = 'Unreachable'
+        item['health'] = 'Unreachable'
+        item['last_error'] = item.get('last_error') or 'rar2fs mount is missing'
     item['retry_limit_effective'] = mount_retry_limit(item)
     item['timeout_effective'] = mount_timeout(item)
     return item
@@ -500,7 +523,6 @@ def _rar2fs_mount(record: Dict[str, Any]) -> None:
     if not rar_mounted(mount_to):
         raise RuntimeError("rar2fs mount not found")
     update_mount_status(mount_id, "Mounted", None)
-    add_log("INFO", f"Mounted {record['source_path']}", {"mount_to": str(mount_to)}, mount_id=mount_id)
 
 
 def try_unmount_path(path: Path) -> None:
@@ -881,8 +903,11 @@ def shutdown():
 
 
 @app.get("/")
-def index() -> FileResponse:
-    return FileResponse(STATIC_DIR / "index.html")
+def index() -> HTMLResponse:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    for asset in ("styles.css", "app.js"):
+        html = html.replace(f"/static/{asset}\"", f"/static/{asset}?v={APP_VERSION}\"")
+    return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/login")
@@ -1130,6 +1155,38 @@ def browse_path(path: Optional[str]=None,user:str=Depends(require_user)):
     except Exception as exc:
         raise HTTPException(400,detail='Directory unavailable: '+error_text(exc)) from exc
     return {'path':str(selected),'parent':str(selected.parent),'roots':[str(p) for p in ALLOWED_LOCAL_ROOTS],'entries':entries}
+
+
+class RemoteBrowseRequest(BaseModel):
+    source_type: str = Field(pattern=r'^(smb|nfs)$')
+    source_path: str = Field(min_length=1, max_length=4096)
+    username: str = Field(default='', max_length=256)
+    password: str = Field(default='', max_length=4096)
+    smb_version: str = Field(default='3.0', pattern=r'^(2\.1|3\.0|3\.02|3\.1\.1)$')
+    nfs_version: str = Field(default='auto', pattern=r'^(auto|3|4|4\.0|4\.1|4\.2)$')
+
+
+@app.post('/api/remote-browse')
+async def browse_remote(request: Request, user: str = Depends(require_user)):
+    # Do not echo invalid request bodies containing a password.
+    try:
+        payload = RemoteBrowseRequest.model_validate(await request.json())
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, detail='Invalid discovery request.') from exc
+    # Discovery never writes a mount record or logs supplied credentials.
+    try:
+        return await run_in_threadpool(discover, payload.source_type, payload.source_path,
+                        payload.username if payload.source_type=='smb' else '',
+                        payload.password if payload.source_type=='smb' else '',
+                        payload.smb_version, payload.nfs_version, run_cmd,
+                        normalize_smb_path if payload.source_type=='smb' else normalize_nfs_path,
+                        CREDENTIAL_ROOT, REMOTE_ROOT)
+    except ValueError as exc:
+        raise HTTPException(400, detail='Invalid discovery server or credentials.') from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, detail='Discovery unavailable; check network, dependencies or retry shortly.') from exc
+    except OSError as exc:
+        raise HTTPException(503, detail='Discovery temporary storage unavailable.') from exc
 
 
 def require_monitoring(request: Request):
@@ -1631,6 +1688,7 @@ def start_record(record,reset=False,recovery=False):
         save_probe(mid,result)
         if not result['ok']:
             raise RuntimeError(result['error'])
+        add_log('INFO', f"Mounted {record['source_path']}", {'mount_to':record['mount_to']}, mount_id=mid)
         update_observed(mid,record['mount_name'],True)
     except Exception as exc:
         with db() as conn:

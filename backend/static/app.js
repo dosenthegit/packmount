@@ -45,10 +45,10 @@ async function download(path,options={},fallback='packmount-download') {
 async function perform(button,fn) {
   if(state.busy) return;
   state.busy=true;
-  const original=button?.textContent;
+  const original=button?.innerHTML;
   if(button){button.disabled=true;button.textContent='Working...';}
   try {await fn();} catch(err){toast(err.message||String(err),true);}
-  finally {state.busy=false;if(button?.isConnected){button.disabled=false;button.textContent=original;}}
+  finally {state.busy=false;if(button?.isConnected){button.disabled=false;button.innerHTML=original;}}
 }
 function showLogin(){
   state.authenticated=false;state.mounts=[];state.shares=[];state.logs=[];state.system={};state.settings=null;state.editMount=null;state.editShare=null;
@@ -69,7 +69,19 @@ function formatDate(value){if(!value)return 'Not checked';const date=new Date(va
 function formatTime(value){if(!value)return '';const date=new Date(value);return Number.isNaN(date.getTime())?'':date.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});}
 function formatBytes(n){if(n==null||!Number.isFinite(Number(n)))return 'Unknown';let bytes=Math.max(0,Number(n)),units=['B','KiB','MiB','GiB','TiB','PiB'],i=0;while(bytes>=1024&&i<units.length-1){bytes/=1024;i++;}return `${bytes.toFixed(i>=3?1:0)} ${units[i]}`;}
 function duration(value){if(!value)return '';const ms=Date.now()-new Date(value).getTime();if(!Number.isFinite(ms))return '';const seconds=Math.max(0,Math.floor(ms/1000)),days=Math.floor(seconds/86400),hours=Math.floor(seconds%86400/3600),minutes=Math.floor(seconds%3600/60);return days?`${days}d ${hours}h`:hours?`${hours}h ${minutes}m`:`${minutes}m`;}
-function statusClass(status){return ['OK','Mounted','Active','Operational'].includes(status)?'ok':errorStates.has(status)?'bad':['Unknown','Checking','Mounting','Waiting','Reconnecting','Stopping','Suspended','WARN','WARNING'].includes(status)?'warn':'';}
+function statusClass(status){
+  const key=String(status||'Unknown').trim().toUpperCase();
+  if(['OK','MOUNTED','ACTIVE','OPERATIONAL','SUCCESS'].includes(key))return 'ok';
+  if(['ERROR','UNREACHABLE','RETRY LIMIT REACHED','FAILED','CRITICAL','FATAL'].includes(key))return 'bad';
+  if(['UNKNOWN','CHECKING','MOUNTING','WAITING','RECONNECTING','STOPPING','SUSPENDED','WARN','WARNING'].includes(key))return 'warn';
+  return ['INFO','DEBUG','NOTICE'].includes(key)?'info':'neutral';
+}
+function activityClass(log){
+  const level=String(log.level||'').trim().toUpperCase();
+  if(['ERROR','CRITICAL','FATAL','WARN','WARNING','SUCCESS'].includes(level))return statusClass(level);
+  if(level==='INFO'&&/^(Mounted |Mount recovered:|Enabled (SMB|NFS) share |RAR archive validation passed|Webhook test delivered)/i.test(log.message||''))return 'ok';
+  return statusClass(level);
+}
 function badge(status){return `<span class="status ${statusClass(status)}">${escapeHtml(status||'Unknown')}</span>`;}
 function sourceType(type){return type==='local'?'Local folder':String(type||'').toUpperCase();}
 function storage(m,compact=false){
@@ -84,16 +96,21 @@ function renderOverview(){
   byId('mountedCount').textContent=mounted;byId('stoppedCount').textContent=stopped;byId('shareCount').textContent=active.length;
   byId('shareBreakdown').textContent=`${active.filter(s=>s.share_type==='smb').length} SMB / ${active.filter(s=>s.share_type==='nfs').length} NFS`;
   byId('errorCount').textContent=errors;byId('errorCount').classList.toggle('has-errors',errors>0);
-  const health=state.system.health||{};const unhealthy=Object.values(health).includes('Error')||errors>0;
-  const label=unhealthy?'Attention required':Object.keys(health).length?'Services OK':'Checking system';
-  ['sideHealth','topHealth'].forEach(id=>{const el=byId(id);el.textContent=label;el.classList.toggle('bad',unhealthy);el.classList.toggle('ok',!unhealthy&&!!Object.keys(health).length);});
-  byId('sideVersion').textContent=`Version ${state.system.version||'--'}`;
+  const health=state.system.health||{};const systemButton=byId('systemStatusBtn');const values=Object.values(health);const unhealthy=values.includes('Error')||errors>0;const warning=!unhealthy&&values.some(v=>['WARN','WARNING','Checking','Unknown'].includes(v));
+  if(systemButton){
+    systemButton.classList.toggle('ok',!unhealthy&&!warning&&!!values.length);
+    systemButton.classList.toggle('bad',unhealthy);
+    systemButton.classList.toggle('warn',warning);
+    const detail=unhealthy?'Issues detected':warning||!values.length?'Status pending':'All enabled services operational';
+    systemButton.title=`${detail}. Open Settings to view service status.`;
+    systemButton.setAttribute('aria-label',`System Status: ${detail}. Open Settings to view service status.`);
+  }
   byId('overviewMounts').innerHTML=state.mounts.slice(0,6).map(m=>`<div class="overview-row"><div class="item-name"><strong>${escapeHtml(m.mount_name)}</strong><small>${escapeHtml(sourceType(m.source_type))}${m.mount_group?' &middot; '+escapeHtml(m.mount_group):''} &middot; ${escapeHtml(m.source_path)}</small></div><div class="storage-mini">${storage(m,true)}</div>${badge(m.status)}</div>`).join('')||'<p class="empty">No mounts configured. Add a source to get started.</p>';
   byId('systemHealthList').innerHTML=healthList(health);
   byId('overviewShares').innerHTML=state.shares.slice(0,5).map(s=>`<div class="share-summary-row"><div class="item-name"><strong>${escapeHtml(s.share_name)}</strong><small>${escapeHtml(s.share_type.toUpperCase())} &middot; ${s.permission==='rw'?'Read/write':'Read-only'} &middot; ${escapeHtml(s.path)}</small></div>${badge(s.status)}</div>`).join('')||'<p class="empty">No shares configured.</p>';
-  byId('activityList').innerHTML=state.logs.slice(0,5).map(l=>`<div class="activity-row"><span class="event-dot ${l.level==='ERROR'?'bad':['WARN','WARNING'].includes(l.level)?'warn':''}"></span><span class="event-message">${escapeHtml(l.message)}</span><time title="${escapeHtml(formatDate(l.created_at))}">${escapeHtml(formatTime(l.created_at))}</time></div>`).join('')||'<p class="empty">No events yet.</p>';
+  byId('activityList').innerHTML=state.logs.slice(0,5).map(l=>`<div class="activity-row"><span class="event-dot ${activityClass(l)}" title="${escapeHtml(l.level||'Unknown')}" aria-label="${escapeHtml(l.level||'Unknown')}"></span><span class="event-message">${escapeHtml(l.message)}</span><time title="${escapeHtml(formatDate(l.created_at))}">${escapeHtml(formatTime(l.created_at))}</time></div>`).join('')||'<p class="empty">No events yet.</p>';
   byId('lastRefreshed').textContent=`Last refreshed ${new Date().toLocaleTimeString()} | Capacity and health are sampled; end-to-end client reads are not tested.`;
-  byId('settingsHealth').innerHTML=healthList(health);byId('installedVersion').textContent=`Installed version: ${state.system.version||'Unknown'}`;
+  byId('settingsHealth').innerHTML=healthList(health);byId('sambaStatus').innerHTML=badge(health.SMB||'Unknown');byId('nfsStatus').innerHTML=badge(health.NFS||'Unknown');byId('installedVersion').textContent=`Installed version: ${state.system.version||'Unknown'}`;
 }
 function groupOptions(){
   const groups=[...new Set(state.mounts.map(m=>m.mount_group||''))].sort(), filter=byId('groupFilter'), previous=filter.value;
@@ -149,10 +166,10 @@ async function navigate(page){
   try{if(page==='settings')await loadSettings();else if(page==='logs')await loadLogs();else await refreshAll();}catch(err){toast(err.message,true);}
 }
 function sourceFields(){
-  const type=val('sourceType');byId('browseBtn').hidden=type!=='local';
+  const type=val('sourceType');byId('browseBtn').hidden=false;
   for(const id of ['smbUserField','smbPasswordField','smbVersionField'])byId(id).hidden=type!=='smb';
   byId('nfsVersionField').hidden=type!=='nfs';byId('remoteOptionsField').hidden=type==='local';
-  byId('sourcePath').placeholder=({local:'/data/archive',smb:'//nas/archive',nfs:'nas:/exports/archive'})[type];
+  byId('sourcePath').placeholder=({local:'/data/archive',smb:'//nas or //nas/archive',nfs:'nas or nas:/exports/archive'})[type];
 }
 function openMountForm(m=null){
   state.editMount=m?.id||null;byId('mountForm').reset();byId('mountForm').hidden=false;
@@ -242,10 +259,23 @@ async function loadLogs(){
   byId('logRows').innerHTML=(result.items||[]).map(l=>`<div class="log-line"><time>${escapeHtml(formatDate(l.created_at))}</time>${badge(l.level==='WARN'?'WARNING':l.level)}<div><p>${escapeHtml(l.message)}</p>${l.mount_id?`<small>Mount: ${escapeHtml(state.mounts.find(m=>m.id===l.mount_id)?.mount_name||l.mount_id)}</small>`:''}${l.details?`<small>${escapeHtml(l.details)}</small>`:''}</div></div>`).join('')||'<p class="empty">No matching log entries.</p>';
 }
 async function browsePath(path=''){
+  byId('pathDialogTitle').textContent='Choose local folder';byId('browseNotice').hidden=true;byId('pathUpBtn').hidden=false;byId('selectPathBtn').hidden=false;byId('selectPathBtn').textContent='Select this folder';byId('rootList').hidden=false;
   const data=await api('/api/path'+(path?'?path='+enc(path):''));state.path=data.path;state.pathParent=data.parent;
   byId('pathCurrent').textContent=data.path;byId('rootList').innerHTML=(data.roots||[]).map(r=>`<button class="secondary-btn" data-folder="${escapeHtml(r)}">${escapeHtml(r)}</button>`).join('');
   byId('directoryList').innerHTML=(data.entries||[]).map(e=>`<button data-folder="${escapeHtml(e.path)}">${escapeHtml(e.name)}</button>`).join('')||'<p class="empty">No subfolders.</p>';
   byId('pathUpBtn').disabled=!data.parent||data.parent===data.path||!(data.roots||[]).some(root=>data.parent===root||data.parent.startsWith(root+'/'));
+  if(!byId('pathDialog').open)byId('pathDialog').showModal();
+}
+async function browseRemote(){
+  const type=val('sourceType'), source=val('sourcePath').trim();
+  if(!source)throw new Error('Enter the server hostname or IP address first.');
+  const result=await post('/api/remote-browse',{source_type:type,source_path:source,username:type==='smb'?val('sourceUsername'):'',password:type==='smb'?val('sourcePassword'):'',smb_version:val('smbVersion'),nfs_version:val('nfsVersion')});
+  if(!state.authenticated)return;
+  byId('pathDialogTitle').textContent=type==='smb'?'Choose SMB share':'Choose NFS export';
+  byId('pathCurrent').textContent=result.server;
+  byId('rootList').hidden=true;byId('rootList').textContent='';byId('pathUpBtn').hidden=true;byId('selectPathBtn').hidden=true;
+  byId('browseNotice').hidden=false;byId('browseNotice').textContent=[`Checked ${result.checked} paths. Select a readable source below.`,...(result.warnings||[])].join(' ');
+  byId('directoryList').innerHTML=(result.entries||[]).map(e=>`<button type="button" data-remote-source="${escapeHtml(e.path)}"><strong>${escapeHtml(e.name)}</strong><small>${escapeHtml(e.path)}</small></button>`).join('')||'<p class="empty">No accessible sources found. You can enter a known path manually.</p>';
   if(!byId('pathDialog').open)byId('pathDialog').showModal();
 }
 function bind(){
@@ -262,9 +292,9 @@ function bind(){
   byId('mountForm').onsubmit=e=>{e.preventDefault();perform(e.submitter,async()=>{const editing=state.editMount;if(editing&&!confirm('Save changes? An active mount and its shares will be interrupted.'))return;try{if(editing)await put(mountUrl(editing),mountPayload());else await post('/api/mounts',mountPayload());closeMountForm();toast(editing?'Mount updated':'Mount created');}finally{await refreshAll();}});};
   byId('groupFilter').onchange=renderMounts;byId('mountRows').onclick=e=>{const b=e.target.closest('[data-mount-action]');if(b&&!state.busy)mountAction(b).catch(err=>toast(err.message,true));};
   $$('[data-bulk]').forEach(b=>b.onclick=()=>perform(b,async()=>{const group=val('groupFilter');const mounts=state.mounts.filter(m=>group==='*'||(m.mount_group||'')===group);if(!mounts.length)return;const action=b.dataset.bulk;if(action==='start'? !confirm(`Start ${mounts.length} mounts?`):!await warnClients(mounts,action[0].toUpperCase()+action.slice(1)))return;const result=await post('/api/mounts/bulk',{action,group:group==='*'?null:group});await refreshAll();openDialog('Group operation results',`<pre>${escapeHtml(result.items.map(x=>`${x.name}: ${x.ok?'OK':x.error}`).join('\n'))}</pre>`);}));
-  byId('browseBtn').onclick=e=>perform(e.currentTarget,async()=>{try{await browsePath(val('sourcePath').trim());}catch(_){await browsePath();}});
+  byId('browseBtn').onclick=e=>perform(e.currentTarget,async()=>{if(val('sourceType')!=='local'){await browseRemote();return;}try{await browsePath(val('sourcePath').trim());}catch(_){await browsePath();}});
   byId('closePathBtn').onclick=()=>byId('pathDialog').close();byId('pathUpBtn').onclick=()=>browsePath(state.pathParent).catch(err=>toast(err.message,true));
-  ['rootList','directoryList'].forEach(id=>byId(id).onclick=e=>{const b=e.target.closest('[data-folder]');if(b)browsePath(b.dataset.folder).catch(err=>toast(err.message,true));});
+  ['rootList','directoryList'].forEach(id=>byId(id).onclick=e=>{const remote=e.target.closest('[data-remote-source]');if(remote){set('sourcePath',remote.dataset.remoteSource);byId('pathDialog').close();return;}const b=e.target.closest('[data-folder]');if(b)browsePath(b.dataset.folder).catch(err=>toast(err.message,true));});
   byId('selectPathBtn').onclick=()=>{set('sourcePath',state.path);byId('pathDialog').close();};
   byId('closeActionDialog').onclick=()=>{byId('actionDialog').close();byId('dialogBody').textContent='';};
   byId('addShareBtn').onclick=()=>openShareForm();byId('cancelShare').onclick=closeShareForm;byId('shareType').onchange=shareFields;

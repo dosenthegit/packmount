@@ -17,16 +17,15 @@
         <button class="nav-item" data-section="settings"><span class="nav-icon" aria-hidden="true">&#9881;</span><span>Settings</span></button>
         <button class="nav-item" data-section="logs"><span class="nav-icon" aria-hidden="true">&#9776;</span><span>Logs</span></button>
       </nav>
-      <div class="side-status"><span id="sideHealth" class="health-label">Checking system</span><small id="sideVersion">PackMount</small></div>
     </aside>
     <main class="main" id="mainContent">
       <header class="topbar">
         <div><p class="eyebrow">PACKMOUNT CONTROL CENTER</p><h2 id="pageTitle">Overview</h2></div>
         <div class="top-actions">
-          <span id="topHealth" class="health-label">Checking</span>
+          <button class="status-chip" id="systemStatusBtn" type="button" data-go="settings" title="Open Settings to view service status" aria-label="Open Settings to view system service status"><span class="status-chip-label">System Status</span><span class="status-chip-chevron" aria-hidden="true">&#8250;</span></button>
           <label class="theme-label"><span class="sr-only">Color theme</span><select id="themeSelect" aria-label="Color theme"><option value="auto">System theme</option><option value="dark">Dark</option><option value="light">Light</option></select></label>
           <button class="secondary-btn icon-btn" id="refreshBtn" title="Refresh" aria-label="Refresh">&#8635;</button>
-          <button class="secondary-btn" id="logoutBtn">Log out</button>
+          <button class="secondary-btn icon-btn" id="logoutBtn" type="button" title="Log out" aria-label="Log out"><svg class="svg-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M14 4h5a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10 16l4-4-4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 12H4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg><span class="sr-only">Log out</span></button>
         </div>
       </header>
       <section id="page-overview" class="page">
@@ -133,7 +132,7 @@
   <div class="modal-backdrop" id="loginBackdrop">
     <form class="login-modal panel" id="loginForm"><div class="brand"><div class="brand-logo" aria-hidden="true"><span></span><span></span><span></span></div><div><h1>PackMount</h1><p>Sign in to manage your archives</p></div></div><div class="field"><label for="loginUsername">Username</label><input id="loginUsername" value="admin" required autocomplete="username"></div><div class="field"><label for="loginPassword">Password</label><input id="loginPassword" type="password" required autocomplete="current-password"></div><label class="checkbox-label"><input id="rememberMe" type="checkbox" checked> Remember me</label><button class="primary-btn full" type="submit">Log in</button></form>
   </div>
-  <dialog id="pathDialog" class="dialog panel"><div class="panel-heading"><h3>Choose local folder</h3><button class="secondary-btn" type="button" id="closePathBtn">Close</button></div><div id="rootList" class="toolbar-actions"></div><p id="pathCurrent" class="path-current"></p><div class="toolbar-actions"><button class="secondary-btn" id="pathUpBtn">Parent</button><button class="primary-btn" id="selectPathBtn">Select this folder</button></div><div id="directoryList" class="directory-list"></div></dialog>
+  <dialog id="pathDialog" class="dialog panel"><div class="panel-heading"><h3 id="pathDialogTitle">Choose local folder</h3><button class="secondary-btn" type="button" id="closePathBtn">Close</button></div><div id="rootList" class="toolbar-actions"></div><p id="pathCurrent" class="path-current"></p><div class="toolbar-actions"><button class="secondary-btn" id="pathUpBtn">Parent</button><button class="primary-btn" id="selectPathBtn">Select this folder</button></div><div id="browseNotice" class="footnote" role="status" hidden></div><div id="directoryList" class="directory-list"></div></dialog>
   <dialog id="actionDialog" class="dialog panel"><div class="panel-heading"><h3 id="dialogTitle">Details</h3><button id="closeActionDialog" class="secondary-btn">Close</button></div><div id="dialogBody"></div></dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/static/app.js"></script>

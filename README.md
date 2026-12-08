@@ -1,12 +1,14 @@
 # PackMount
 
+Version 1.5.2
+
 A Docker-based web interface for accessing RAR archive contents on demand with rar2fs, without permanently extracting them. Mount local, SMB or NFS sources and optionally share their contents over SMB or NFS.
 
 ![PackMount interface with example data](docs/mockup.png)
 
 ## Features
 
-- Local, SMB and NFS sources with connection tests, automatic recovery and capacity checks.
+- Local, SMB and NFS source browsing, connection tests, automatic recovery and capacity checks.
 - Mount groups, bulk operations, full editing, cloning and RAR archive validation.
 - SMB/NFS export management, client restrictions and SMB session information.
 - Web administration, themes, configuration backup/restore, filtered logs and diagnostics.
@@ -43,9 +45,11 @@ Open `http://HOST_IP:8080` and log in.
 | Settings | Defaults, recovery, services, credentials, backups, monitoring and diagnostics |
 | Logs | Search, filter, export and clear activity logs |
 
-Add a source such as `/data/archive`, `//nas/archive` or `nas:/exports/archive`. Choose a direct child of `/mnt/packmount`, enable Automount if required and retain Read-only unless writing is necessary. Test the source and mount it. To share the resulting view, select the mounted folder in Shares and specify client restrictions. SMB: `\\HOST_IP\archive`. NFS: `showmount -e HOST_IP`.
+Click **System Status** in the header to view service status in Settings. The sign-out icon ends the web session.
 
-To validate an archive, enter its relative `.rar` path in the original source, not the unpacked view. Manual stops suspend shares and automatic recovery until explicitly started again. Health and export checks are sampled, not full client-side file reads.
+Under Mounts, choose a source type. Browse local folders, or enter a server name/IP (e.g. `//nas` for SMB or `nas` for NFS) and click Browse. For SMB enter the source account and password first; only shares that pass a directory-listing check are offered. NFS uses the client network identity and filesystem permissions, not SMB credentials. Select a result or enter a known path manually. Choose a direct child of `/mnt/packmount`, enable Automount if required and retain Read-only unless writing is necessary. Test the source and mount it. To share the resulting view, select the mounted folder in Shares and specify client restrictions. SMB: `\\HOST_IP\archive`. NFS: `showmount -e HOST_IP`.
+
+To validate an archive, enter its relative `.rar` path in the original source, not the unpacked view. Manual stops suspend shares and automatic recovery until explicitly started again. Mount status uses observed filesystems and recent access checks; stale health is shown as Checking. Activity uses green for confirmed success, blue for information, amber for warnings and red for errors. Health and export checks are sampled, not full client-side file reads.
 
 ## Operations
 

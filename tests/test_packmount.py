@@ -1,4 +1,5 @@
-import os, sys, tempfile, unittest, uuid
+import os, sys, tempfile, unittest, uuid, time
+from subprocess import CompletedProcess
 from pathlib import Path
 from unittest.mock import patch
 root = tempfile.TemporaryDirectory()
@@ -12,6 +13,11 @@ class PackMountTests(unittest.TestCase):
         with app.db() as c:
             for table in ('shares','mounts','logs','settings'): c.execute('DELETE FROM '+table)
         app.load_settings()
+        app.SERVICE_OBSERVATION.clear()
+        app.OBSERVATION_TIME=0
+        app.APPLIED_SHARES.clear()
+        app.SHARE_APPLY_TIME.clear()
+        app.FAILED_SHARE_APPLIES.clear()
     def test_api_auth_and_health(self):
         from fastapi.testclient import TestClient
         with TestClient(app.app) as client:
@@ -143,6 +149,102 @@ class PackMountTests(unittest.TestCase):
                 self.assertNotIn('secret-value',str(client.post('/api/remote-browse',json={**payload,'source_type':'invalid'}).json()))
                 self.assertEqual(discover.call_count,1)
             self.assertEqual(app.normalize_smb_path('//nas/Media Files'),'//nas/Media Files')
+
+    def healthy_mount(self, kind='smb'):
+        mid=str(uuid.uuid4())
+        source={'smb':'//nas/media','nfs':'nas:/media','local':str(Path(root.name)/'data')}[kind]
+        payload=app.MountCreate(source_type=kind, source_path=source, mount_to=str(app.MOUNT_ROOT/'audit'), mount_name='Audit')
+        record=app.build_mount_record(payload,mid)
+        record.update(status='Mounted',health='OK',checked_at=app.now_iso(),desired_running=1,total_bytes=100,free_bytes=50)
+        with app.db() as c: app.insert_record(c,'mounts',record)
+        return record
+
+    def registered_share(self, record, kind='smb', clients=None):
+        sid=str(uuid.uuid4())
+        with app.db() as c:
+            app.insert_record(c,'shares',dict(id=sid,share_type=kind,share_name='media',path=record['mount_to'],permission='ro',enabled=1,allow_guest=0,allow_network=1,allowed_clients=clients,created_at=app.now_iso(),updated_at=app.now_iso(),fsid=app.next_fsid(c)))
+        return sid
+
+    def test_shared_eligibility_and_monitoring(self):
+        record=self.healthy_mount();sid=self.registered_share(record);remote=['cifs'];dest=['fuse.rar2fs']
+        def fs(path): return dest[0] if str(path)==record['mount_to'] else remote[0]
+        with patch.object(app,'mount_type',side_effect=fs),patch.object(app,'enabled',return_value=True),patch.object(app,'observe_exports'):
+            app.SERVICE_OBSERVATION['smb']={'media'};app.OBSERVATION_TIME=time.monotonic()
+            self.assertTrue(app.mount_available(record['mount_to']))
+            self.assertEqual(app.get_serialized_mount(record['id'])['status'],'Mounted')
+            self.assertEqual(app.get_serialized_share(sid)['status'],'Active')
+            remote[0]=''
+            self.assertFalse(app.mount_available(record['mount_to']))
+            self.assertEqual(app.get_serialized_mount(record['id'])['status'],'Unreachable')
+            self.assertEqual(app.monitoring('admin')['shares'][0]['status'],'Error')
+            with patch.object(app,'run_cmd') as run:
+                with self.assertRaises(HTTPException): app.preview_mount(record['id'],'admin')
+                run.assert_not_called()
+            remote[0]='cifs'
+            with app.db() as c: c.execute("UPDATE mounts SET checked_at='2000-01-01T00:00:00+00:00'")
+            self.assertFalse(app.mount_available(record['mount_to']))
+            self.assertEqual(app.get_serialized_mount(record['id'])['status'],'Checking')
+            self.assertIsNone(app.get_serialized_mount(record['id'])['free_bytes'])
+            self.assertNotEqual(app.get_serialized_share(sid)['status'],'Active')
+            dest[0]='ext4'
+            self.assertEqual(app.get_serialized_mount(record['id'])['status'],'Error')
+
+    def test_share_export_cache_expiration_and_acl(self):
+        record=self.healthy_mount();sid=self.registered_share(record,clients='192.168.1.0/24')
+        with patch.object(app,'mount_type',side_effect=lambda path:'fuse.rar2fs' if str(path)==record['mount_to'] else 'cifs'),patch.object(app,'enabled',return_value=True),patch.object(app,'observe_exports'):
+            app.SERVICE_OBSERVATION['smb']={'media'};app.OBSERVATION_TIME=time.monotonic()-app.EXPORT_OBSERVATION_TTL-1
+            self.assertEqual(app.get_serialized_share(sid)['status'],'Unknown')
+            app.OBSERVATION_TIME=time.monotonic();app.SERVICE_OBSERVATION['smb']=set()
+            self.assertEqual(app.get_serialized_share(sid)['status'],'Unknown')
+            with app.db() as c: c.execute('UPDATE shares SET allowed_clients=NULL')
+            self.assertEqual(app.get_serialized_share(sid)['status'],'Error')
+            app.SERVICE_OBSERVATION['smb']={'media'}
+            with app.db() as c: c.execute('UPDATE shares SET enabled=0')
+            self.assertEqual(app.get_serialized_share(sid)['status'],'Error')
+
+    def test_activation_logs_follow_observed_status(self):
+        record=self.healthy_mount()
+        payload=app.ShareCreate(share_type='smb',share_name='media',path=record['mount_to'])
+        with patch.object(app,'mount_type',side_effect=lambda path:'fuse.rar2fs' if str(path)==record['mount_to'] else 'cifs'),patch.object(app,'enabled',return_value=True),patch.object(app,'apply_all_shares'),patch.object(app,'automatic_backup'),patch.object(app,'observe_exports'):
+            app.SERVICE_OBSERVATION['smb']=set();app.OBSERVATION_TIME=time.monotonic()
+            result=app.create_share(payload,'admin')['item']
+            self.assertEqual(result['status'],'Error')
+            with app.db() as c: event=c.execute('SELECT level,message FROM logs ORDER BY id DESC LIMIT 1').fetchone()
+            self.assertEqual(event['level'],'ERROR');self.assertIn('not verified',event['message'])
+            sid=result['id'];app.SERVICE_OBSERVATION['smb']=None
+            self.assertEqual(app.verify_share_operation(sid,'Enabled')['status'],'Unknown')
+            with app.db() as c: event=c.execute('SELECT level,message FROM logs ORDER BY id DESC LIMIT 1').fetchone()
+            self.assertEqual(event['level'],'WARN')
+            app.SERVICE_OBSERVATION['smb']={'media'}
+            self.assertEqual(app.verify_share_operation(sid,'Enabled')['status'],'Active')
+            with app.db() as c: event=c.execute('SELECT level,message FROM logs ORDER BY id DESC LIMIT 1').fetchone()
+            self.assertEqual((event['level'],event['message']),('INFO','Enabled SMB share media'))
+
+    def test_export_reconciliation_on_stale_and_fresh_health(self):
+        record=self.healthy_mount('nfs');sid=self.registered_share(record,'nfs','192.168.1.0/24')
+        with tempfile.TemporaryDirectory() as tmp,patch.object(app,'NFS_EXPORTS_PATH',Path(tmp)/'exports'),patch.object(app,'enabled',side_effect=lambda kind:kind=='nfs'),patch.object(app,'mount_type',side_effect=lambda path:'fuse.rar2fs' if str(path)==record['mount_to'] else 'nfs4'),patch.object(app,'run_cmd',return_value=CompletedProcess([],0,'','')):
+            app.apply_all_shares(kinds={'nfs'})
+            self.assertIn(record['mount_to'],app.NFS_EXPORTS_PATH.read_text());self.assertEqual(app.APPLIED_SHARES['nfs'],{sid})
+            with app.db() as c: c.execute("UPDATE mounts SET checked_at='2000-01-01T00:00:00+00:00'")
+            app.reconcile_share_eligibility()
+            self.assertNotIn(record['mount_to'],app.NFS_EXPORTS_PATH.read_text());self.assertEqual(app.APPLIED_SHARES['nfs'],set())
+            with app.db() as c: c.execute('UPDATE mounts SET checked_at=?',(app.now_iso(),))
+            app.reconcile_share_eligibility()
+            self.assertIn(record['mount_to'],app.NFS_EXPORTS_PATH.read_text());self.assertEqual(app.APPLIED_SHARES['nfs'],{sid})
+
+    def test_nfs_observation_requires_running_service(self):
+        with patch.object(app,'enabled',side_effect=lambda kind:kind=='nfs'),patch.object(app,'nfs_service_running',return_value=False),patch.object(app,'run_cmd') as run:
+            app.observe_exports(force=True)
+            self.assertIsNone(app.SERVICE_OBSERVATION['nfs']);run.assert_not_called()
+        with patch.object(app,'enabled',side_effect=lambda kind:kind=='nfs'),patch.object(app,'nfs_service_running',return_value=True),patch.object(app,'run_cmd',return_value=CompletedProcess([],0,'/mnt/media 192.168.1.0/24(ro)\n','')):
+            app.observe_exports(force=True)
+            self.assertEqual(app.SERVICE_OBSERVATION['nfs'],{'/mnt/media'})
+
+    def test_local_image_version_matches_release(self):
+        base=Path(__file__).resolve().parents[1]
+        version=(base/'VERSION').read_text().strip()
+        self.assertIn('image: packmount:'+version+'\n',(base/'docker-compose.yml').read_text())
+        self.assertEqual(app.APP_VERSION,version)
 
     def test_archive_path_and_diagnostics(self):
         with patch.object(app,'get_mount_record',return_value={'mount_to':'/test','source_type':'local','source_path':'/test'}),patch.object(app,'mount_available',return_value=True):

@@ -1,6 +1,6 @@
 # PackMount
 
-Version 1.5.2
+Version 1.5.3
 
 A Docker-based web interface for accessing RAR archive contents on demand with rar2fs, without permanently extracting them. Mount local, SMB or NFS sources and optionally share their contents over SMB or NFS.
 
@@ -49,11 +49,11 @@ Click **System Status** in the header to view service status in Settings. The si
 
 Under Mounts, choose a source type. Browse local folders, or enter a server name/IP (e.g. `//nas` for SMB or `nas` for NFS) and click Browse. For SMB enter the source account and password first; only shares that pass a directory-listing check are offered. NFS uses the client network identity and filesystem permissions, not SMB credentials. Select a result or enter a known path manually. Choose a direct child of `/mnt/packmount`, enable Automount if required and retain Read-only unless writing is necessary. Test the source and mount it. To share the resulting view, select the mounted folder in Shares and specify client restrictions. SMB: `\\HOST_IP\archive`. NFS: `showmount -e HOST_IP`.
 
-To validate an archive, enter its relative `.rar` path in the original source, not the unpacked view. Manual stops suspend shares and automatic recovery until explicitly started again. Mount status uses observed filesystems and recent access checks; stale health is shown as Checking. Activity uses green for confirmed success, blue for information, amber for warnings and red for errors. Health and export checks are sampled, not full client-side file reads.
+To validate an archive, enter its relative `.rar` path in the original source, not the unpacked view. Manual stops suspend shares and automatic recovery until explicitly started again. Mounted requires the expected filesystems and a recent access probe. Active shares require a fresh server export observation and an accessible mount. Unverified exports are not reported as successful. System Status includes mount, share and service health; amber indicates pending or unknown status. If the API refresh fails, live status becomes Unknown until a successful refresh. Activity uses green for confirmed success, blue for information, amber for warnings and red for errors. These checks do not replace client-side file reads.
 
 ## Operations
 
-Keep `.env`, `config/`, `data/` and `mounts/` when upgrading. Back up before changes. Settings saved in the GUI persist and override supported environment defaults; host paths and the trusted local-root boundary remain deployment settings.
+Keep `.env`, `config/`, `data/` and `mounts/` when upgrading. Back up before changes. The image update script pins the previous container image, verifies its offline configuration archive before starting the update, and attempts rollback if the update fails. Settings saved in the GUI persist and override supported environment defaults; host paths and the trusted local-root boundary remain deployment settings.
 
 ```bash
 # Source-built upgrade after obtaining the new release

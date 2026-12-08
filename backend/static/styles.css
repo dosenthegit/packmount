@@ -84,6 +84,7 @@ small { color: var(--muted); line-height: 1.5; }
 .metric span { color: var(--muted); font-size: .82rem; font-weight: 600; }
 .metric strong { font-size: 2.45rem; line-height: 1.1; font-variant-numeric: tabular-nums; letter-spacing: -.06em; }
 .metric:nth-child(1) strong { color: var(--green); }.metric:nth-child(3) strong { color: var(--accent); }.metric:nth-child(4) strong.has-errors { color: var(--red); }
+.metric strong.status-unavailable { color: var(--muted); }
 .metric small { font-size: .73rem; }
 .overview-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 17px; align-items: start; }
 .overview-grid .panel { height: 100%; }

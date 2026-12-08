@@ -342,64 +342,100 @@ def sanitize_mount_name(name: str) -> str:
     return name
 
 
-def serialize_mount(row: sqlite3.Row) -> Dict[str, Any]:
-    item = row_to_dict(row)
-    item.pop('source_password_enc', None)
-    item['has_password'] = bool(row['source_password_enc'])
-    mounted = rar_mounted(Path(item['mount_to']))
-    item['mounted'] = mounted
+def mount_state(record):
+    """One observed state for UI, export eligibility and access checks.
+
+    mounted describes the physical rar2fs mount, not its accessibility.
+    Only Mounted means the entire chain has passed a recent access probe.
+    """
+    item = dict(record)
+    dest = mount_type(Path(item['mount_to']))
+    mounted = dest == 'fuse.rar2fs'
     source_type = item['source_type']
     remote_fs = mount_type(remote_mount_path(item['id'])) if source_type != 'local' else ''
     expected = {'cifs', 'smb3'} if source_type == 'smb' else {'nfs', 'nfs4'}
-    desired = bool(item.get('desired_running'))
-    if item['status'] in {'Mounting','Reconnecting','Stopping'}:
-        pass
-    elif not desired:
+    status = item['status']
+    health = item.get('health', 'Unknown')
+    error = item.get('last_error')
+    if item['mount_to'] in SUSPENDED:
+        status = 'Stopping'
+    elif dest and not mounted:
+        status, health, error = 'Error', 'Unreachable', 'Destination occupied by an unexpected filesystem'
+    elif status in {'Mounting', 'Reconnecting', 'Stopping'}:
+        health = 'Unknown'
+    elif not item.get('desired_running'):
         if mounted or remote_fs:
-            item['status'] = 'Error'
-            item['last_error'] = item.get('last_error') or 'Filesystem remains mounted after stop'
-        elif item['status'] != 'Error':
-            item['status'] = 'Stopped'
-    elif item['status'] in {'Error','Retry limit reached'}:
-        pass
+            status, health = 'Error', 'Unreachable'
+            error = error or 'Filesystem remains mounted after stop'
+        elif status != 'Error':
+            status, health = 'Stopped', 'Unknown'
+    elif status in {'Error', 'Retry limit reached'}:
+        health = 'Unreachable'
     elif mounted and source_type != 'local' and remote_fs not in expected:
-        item['status'] = 'Unreachable'
-        item['health'] = 'Unreachable'
-        item['last_error'] = 'Remote source mount is missing or has an unexpected filesystem'
+        status, health, error = 'Unreachable', 'Unreachable', 'Remote source mount is missing or has an unexpected filesystem'
     elif mounted:
-        if item.get('health') == 'Unreachable':
-            item['status'] = 'Unreachable'
+        if health == 'Unreachable':
+            status = 'Unreachable'
         else:
             try:
                 age = time.time() - datetime.fromisoformat(item['checked_at']).timestamp()
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, KeyError, OverflowError, OSError):
                 age = float('inf')
-            fresh = item.get('health') == 'OK' and age <= max(45, min(RETRY,30)+PROBE_TIMEOUT+10)
-            item['status'] = 'Mounted' if fresh else 'Checking'
-            if not fresh:
-                item['health'] = 'Unknown'
-    elif item['status'] not in {'Waiting','Created'}:
-        item['status'] = 'Unreachable'
-        item['health'] = 'Unreachable'
-        item['last_error'] = item.get('last_error') or 'rar2fs mount is missing'
+            fresh = health == 'OK' and 0 <= age <= max(45, min(RETRY,30)+PROBE_TIMEOUT+10)
+            status, health = ('Mounted', 'OK') if fresh else ('Checking', 'Unknown')
+    elif status not in {'Waiting', 'Created'}:
+        status, health = 'Unreachable', 'Unreachable'
+        error = error or 'rar2fs mount is missing'
+    else:
+        health = 'Unknown'
+    return {'status':status, 'health':health, 'last_error':error, 'mounted':mounted}
+
+
+def serialize_mount(row: sqlite3.Row) -> Dict[str, Any]:
+    item = row_to_dict(row)
+    item['has_password'] = bool(item.pop('source_password_enc', None))
+    item.update(mount_state(item))
+    if item['status'] != 'Mounted':
+        item['total_bytes'] = item['free_bytes'] = None
     item['retry_limit_effective'] = mount_retry_limit(item)
     item['timeout_effective'] = mount_timeout(item)
     return item
+
 
 def serialize_share(row: sqlite3.Row) -> Dict[str, Any]:
     item = row_to_dict(row)
     for key in ('enabled','allow_guest','allow_network'):
         item[key] = bool(item[key])
-    if not item['enabled']:
-        status = 'Disabled'
-    elif not enabled(item['share_type']) or not mount_available(item['path']):
-        status = 'Suspended'
-    elif item.get('last_error'):
+    kind = item['share_type']
+    # Never use an expired or invalidated export observation.
+    observed = None
+    if SHARE_LOCK.acquire(blocking=False):
+        try:
+            if 0 <= time.monotonic()-OBSERVATION_TIME < EXPORT_OBSERVATION_TTL:
+                observed = SERVICE_OBSERVATION.get(kind)
+        finally:
+            SHARE_LOCK.release()
+    key = item['share_name'].lower() if kind == 'smb' else item['path']
+    published = observed is not None and key in observed
+    # Host ACLs can hide SMB shares from a local enumeration. Absence is
+    # not proof of failure (or of removal) in that case.
+    restricted = kind == 'smb' and bool(item.get('allowed_clients')) and item['allow_network']
+    if item.get('last_error'):
         status = 'Error'
+    elif not item['enabled'] or not enabled(kind):
+        status = 'Error' if published else 'Disabled' if not item['enabled'] else 'Suspended'
+    elif item['id'] in SUSPENDED_SHARES or not mount_available(item['path']):
+        status = 'Error' if published else 'Suspended'
+        if published:
+            item['last_error'] = 'Export still advertised while its mount is unavailable'
+    elif observed is None:
+        status = 'Unknown'
+    elif published:
+        status = 'Active'
     else:
-        observed = SERVICE_OBSERVATION.get(item['share_type'])
-        key = item['share_name'].lower() if item['share_type']=='smb' else item['path']
-        status = 'Unknown' if observed is None else 'Active' if key in observed else 'Unknown' if item['share_type']=='smb' and item.get('allowed_clients') else 'Error'
+        status = 'Unknown' if restricted else 'Error'
+        if status == 'Error':
+            item['last_error'] = 'Share not found in the observed server export table'
     item['status'] = status
     return item
 
@@ -579,10 +615,12 @@ def apply_samba_config() -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", SMB_WORKGROUP):
         raise ValueError("Invalid Samba workgroup")
     parts = [samba_global_config()]
+    applied = set()
     for row in rows:
         item = row_to_dict(row)
         if not mount_available(item["path"]) or item["id"] in SUSPENDED_SHARES:
             continue
+        applied.add(item['id'])
         name = sanitize_share_name(item["share_name"])
         path = Path(item["path"])
         assert_under_mount_root(path)
@@ -631,6 +669,7 @@ def apply_samba_config() -> None:
             run_cmd(['smbcontrol','all','reload-config'],timeout=10,check=False)
         raise
     add_log("INFO", "Samba configuration reloaded")
+    return applied
 
 
 def nfs_client_specs(share: Dict[str, Any]) -> List[str]:
@@ -652,10 +691,12 @@ def apply_nfs_exports() -> None:
             "SELECT * FROM shares WHERE enabled=1 AND share_type='nfs' ORDER BY created_at ASC"
         ).fetchall()
     lines = ["# Generated by PackMount. Manual changes may be overwritten.\n"]
+    applied = set()
     for index, row in enumerate(rows, start=1):
         item = row_to_dict(row)
         if not mount_available(item["path"]) or item["id"] in SUSPENDED_SHARES:
             continue
+        applied.add(item['id'])
         path = Path(item["path"])
         assert_under_mount_root(path)
         mode = "rw" if item["permission"] == "rw" else "ro"
@@ -674,6 +715,7 @@ def apply_nfs_exports() -> None:
         add_log("ERROR", "NFS export reload failed", result.stderr or result.stdout)
         raise RuntimeError((result.stderr or result.stdout or "exportfs failed").strip())
     add_log("INFO", "NFS exports reloaded")
+    return applied
 
 
 SUSPENDED = set()
@@ -693,11 +735,16 @@ def _apply_all_shares(strict=True,kinds=None):
             continue
         error = None
         try:
-            fn()
+            applied = fn()
+            APPLIED_SHARES[kind] = set(applied or ())
+            FAILED_SHARE_APPLIES.discard(kind)
         except Exception as exc:
+            FAILED_SHARE_APPLIES.add(kind)
+            # Keep the last successfully applied eligibility set; retry later.
             error = str(exc)
             errors.append(error)
             add_log("ERROR", f"Could not apply {kind} configuration", error)
+        SHARE_APPLY_TIME[kind] = time.monotonic()
         with db() as conn:
             conn.execute("UPDATE shares SET last_error=? WHERE share_type=?", (error, kind))
     if errors and strict:
@@ -865,11 +912,14 @@ def system_health():
             return run_cmd(["pgrep", "-x", name], timeout=2, check=False).returncode == 0
         except RuntimeError:
             return False
+    return {"API": "OK", "FUSE": "OK" if Path("/dev/fuse").exists() and command_exists("rar2fs") else "Error", "SMB": ("OK" if process("smbd") else "Error") if enabled("smb") else "Disabled", "NFS": ("OK" if nfs_service_running() else "Error") if enabled("nfs") else "Disabled"}
+
+
+def nfs_service_running():
     try:
-        nfs_ok = int(Path("/proc/fs/nfsd/threads").read_text().strip()) > 0 and process("rpc.mountd")
-    except (OSError, ValueError):
-        nfs_ok = False
-    return {"API": "OK", "FUSE": "OK" if Path("/dev/fuse").exists() and command_exists("rar2fs") else "Error", "SMB": ("OK" if process("smbd") else "Error") if enabled("smb") else "Disabled", "NFS": ("OK" if nfs_ok else "Error") if enabled("nfs") else "Disabled"}
+        return int(Path("/proc/fs/nfsd/threads").read_text().strip()) > 0 and run_cmd(["pgrep", "-x", "rpc.mountd"], timeout=2, check=False).returncode == 0
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 @app.on_event('shutdown')
@@ -1108,18 +1158,13 @@ def create_share(payload: ShareCreate, user: str = Depends(require_user)) -> Dic
                 conn.execute('DELETE FROM shares WHERE id=?',(share_id,))
             apply_all_shares(strict=False)
             raise
-        observe_exports(force=True)
-        add_log("INFO", f"Enabled {payload.share_type.upper()} share {share_name}", {"path": str(share_path)})
+        return {'item': verify_share_operation(share_id, 'Enabled')}
     except HTTPException:
         raise
     except Exception as exc:
         update_share_error(share_id, str(exc))
         add_log("ERROR", f"Share activation failed for {share_name}", str(exc))
         raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    with db() as conn:
-        row = conn.execute("SELECT * FROM shares WHERE id=?", (share_id,)).fetchone()
-    return {"item": serialize_share(row)}
 
 
 @app.post('/api/shares/{share_id}/toggle')
@@ -1129,7 +1174,7 @@ def toggle_share(share_id: str, user: str = Depends(require_user)) -> Dict[str, 
     if not row['enabled'] and (not enabled(row['share_type']) or not mount_available(row['path'])):
         raise HTTPException(409, detail='Mount or sharing service unavailable')
     change_share(row, {'enabled':int(not row['enabled'])})
-    return {'item': get_serialized_share(share_id)}
+    return {'item': verify_share_operation(share_id, 'Disabled' if row['enabled'] else 'Enabled')}
 
 @app.delete('/api/shares/{share_id}')
 @serialized
@@ -1296,14 +1341,14 @@ def edit_share(share_id: str, payload: ShareCreate, user: str=Depends(require_us
         if conn.execute('SELECT 1 FROM shares WHERE id!=? AND share_type=? AND lower(share_name)=lower(?)',(share_id,payload.share_type,name)).fetchone():
             raise HTTPException(409,detail='Duplicate share name')
     change_share(row,{'share_name':name,'permission':payload.permission,'allow_guest':int(payload.allow_guest),'allow_network':int(payload.allow_network),'allowed_clients':payload.allowed_clients})
-    return {'item':get_serialized_share(share_id)}
+    return {'item':verify_share_operation(share_id, 'Updated')}
 
 @app.get('/api/mounts/{mount_id}/preview')
 
 def preview_mount(mount_id: str, user: str=Depends(require_user)):
     row=get_mount_record(mount_id)
-    if not rar_mounted(Path(row['mount_to'])):
-        raise HTTPException(404,detail='Active mount not found')
+    if not mount_available(row['mount_to']):
+        raise HTTPException(409,detail='Mount must be accessible')
     code="import os,json,itertools,sys; print(json.dumps([{'name':e.name,'directory':e.is_dir(follow_symlinks=False)} for e in itertools.islice(os.scandir(sys.argv[1]),200)]))"
     try:
         result=run_cmd([sys.executable,'-c',code,row['mount_to']],timeout=5,key=('preview',mount_id))
@@ -1318,7 +1363,10 @@ RECOVERY_JOBS = {}
 MOUNT_WORKERS = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='packmount-mount')
 NOTIFY_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix='packmount-notify')
 OBSERVATION_TIME = 0.0
-OBSERVATION_LOCK = threading.Lock()
+EXPORT_OBSERVATION_TTL = 10
+APPLIED_SHARES = {}
+SHARE_APPLY_TIME = {}
+FAILED_SHARE_APPLIES = set()
 OBSERVED_MOUNTS = {}
 
 
@@ -1587,6 +1635,17 @@ def get_serialized_share(share_id):
     return serialize_share(row)
 
 
+def verify_share_operation(share_id, action):
+    item = get_serialized_share(share_id)
+    expected = 'Active' if item['enabled'] else 'Disabled'
+    name = f"{item['share_type'].upper()} share {item['share_name']}"
+    if item['status'] == expected:
+        add_log('INFO', f'{action} {name}', {'path':item['path']})
+    else:
+        add_log('ERROR' if item['status']=='Error' else 'WARN', f'{action} operation not verified for {name}', {'status':item['status'], 'error':item.get('last_error')})
+    return item
+
+
 def insert_record(conn,table,record):
     if table not in {'mounts','shares'}:
         raise ValueError('Invalid table')
@@ -1688,6 +1747,8 @@ def start_record(record,reset=False,recovery=False):
         save_probe(mid,result)
         if not result['ok']:
             raise RuntimeError(result['error'])
+        if not mount_available(record['mount_to']):
+            raise RuntimeError('Mount is no longer available after the access probe')
         add_log('INFO', f"Mounted {record['source_path']}", {'mount_to':record['mount_to']}, mount_id=mid)
         update_observed(mid,record['mount_name'],True)
     except Exception as exc:
@@ -1790,11 +1851,33 @@ def update_observed(mid,name,ok):
 
 
 def mount_available(path):
-    if path in SUSPENDED or not rar_mounted(Path(path)):
-        return False
     with db() as conn:
-        row=conn.execute('SELECT health,desired_running,status FROM mounts WHERE mount_to=?',(path,)).fetchone()
-    return bool(row and row['health']=='OK' and row['desired_running'] and row['status']=='Mounted')
+        row=conn.execute('SELECT * FROM mounts WHERE mount_to=?',(str(path),)).fetchone()
+    return bool(row and mount_state(row)['status']=='Mounted')
+
+
+def reconcile_share_eligibility():
+    """Reapply exports when freshness or a source filesystem changes, even
+    if the persisted health field has not changed. Retry failed reloads
+    at a bounded interval rather than every recovery tick.
+    """
+    with SHARE_LOCK:
+        with db() as conn:
+            shares=[row_to_dict(r) for r in conn.execute('SELECT * FROM shares WHERE enabled=1')]
+        desired={'smb':set(),'nfs':set()}
+        for share in shares:
+            if enabled(share['share_type']) and share['id'] not in SUSPENDED_SHARES and mount_available(share['path']):
+                desired[share['share_type']].add(share['id'])
+        kinds=set()
+        for kind, ids in desired.items():
+            if not enabled(kind):
+                continue
+            different = ids != APPLIED_SHARES.get(kind, set())
+            failed = kind in FAILED_SHARE_APPLIES
+            if (different or failed) and (not failed or time.monotonic()-SHARE_APPLY_TIME.get(kind, -float('inf')) >= 15):
+                kinds.add(kind)
+        if kinds:
+            apply_all_shares(strict=False,kinds=kinds)
 
 
 def auto_attempt(record):
@@ -1848,8 +1931,9 @@ def recovery_tick():
             result=future.result()
             previous=record['health']=='OK'
             save_probe(mid,result)
-            update_observed(mid,record['mount_name'],result['ok'])
-            changed |= previous!=result['ok']
+            accessible=mount_available(record['mount_to'])
+            update_observed(mid,record['mount_name'],accessible)
+            changed |= previous!=accessible
         # Re-read after the probe updates; a timed-out probe may have just set retry time.
         with db() as conn:
             records=[row_to_dict(r) for r in conn.execute('SELECT * FROM mounts')]
@@ -1880,6 +1964,7 @@ def recovery_tick():
                     PROBES[mid]=(PROBE_POOL.submit(probe_mount,record),record['updated_at'])
         if changed:
             apply_all_shares(strict=False)
+        reconcile_share_eligibility()
     finally:
         LOCK.release()
 
@@ -1899,14 +1984,16 @@ def validate_clients(value):
 
 def observe_exports(force=False):
     global OBSERVATION_TIME
-    if not force and time.monotonic()-OBSERVATION_TIME<10:
-        return
-    if not OBSERVATION_LOCK.acquire(blocking=False):
+    if not SHARE_LOCK.acquire(blocking=force):
         return
     try:
+        if not force and time.monotonic()-OBSERVATION_TIME<EXPORT_OBSERVATION_TTL:
+            return
         observed={}
         if enabled('nfs'):
             try:
+                if not nfs_service_running():
+                    raise RuntimeError('NFS service is not running')
                 result=run_cmd(['exportfs','-s'],timeout=3)
                 observed['nfs']={line.split()[0] for line in result.stdout.splitlines() if line.startswith('/')}
             except Exception:
@@ -1922,6 +2009,8 @@ def observe_exports(force=False):
                     os.fchmod(handle.fileno(),0o600)
                     handle.write('username='+smb_user()+'\npassword='+smb_password()+'\n')
                 result=run_cmd(['smbclient','-g','-L','127.0.0.1','-A',filename,'-m','SMB3'],timeout=4,key=('observe','smb'))
+                if re.search(r'NT_STATUS_(?:ACCESS_DENIED|LOGON_FAILURE|CONNECTION_REFUSED|IO_TIMEOUT|UNSUCCESSFUL)', result.stdout+'\n'+result.stderr):
+                    raise RuntimeError('SMB export observation failed')
                 observed['smb']={line.split('|')[1].lower() for line in result.stdout.splitlines() if line.startswith('Disk|') and len(line.split('|'))>1}
             except Exception:
                 observed['smb']=None
@@ -1932,7 +2021,7 @@ def observe_exports(force=False):
         SERVICE_OBSERVATION.update(observed)
         OBSERVATION_TIME=time.monotonic()
     finally:
-        OBSERVATION_LOCK.release()
+        SHARE_LOCK.release()
 
 
 def change_share(old,updates):
@@ -1952,7 +2041,8 @@ def change_share(old,updates):
                 write_record(conn,'shares',old)
         apply_all_shares(strict=False)
         raise HTTPException(409,detail='Share change failed; previous configuration restored: '+error_text(exc)) from exc
-    add_log('INFO',f"Updated share {old['share_name']}")
+    if updates is None:
+        add_log('INFO',f"Deleted share {old['share_name']}")
 
 
 def query_logs(limit,search='',severity='',mount_id='',maximum=500):
@@ -2074,7 +2164,7 @@ def restart_share(share_id:str,user:str=Depends(require_user)):
     finally:
         SUSPENDED_SHARES.discard(share_id)
         apply_all_shares(kinds={row['share_type']})
-    return {'item':get_serialized_share(share_id)}
+    return {'item':verify_share_operation(share_id, 'Restarted')}
 
 
 @app.get('/api/shares/clients')

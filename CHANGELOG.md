@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.3 - Stability and accuracy
+
+- Use one observed mount state for the UI, export eligibility, preview, archive validation and monitoring. Withdraw exports when the mount becomes inaccessible or its access probe expires, and restore eligible exports after fresh health returns.
+- Invalidate stale server export observations and verify export status after share activation, edits and restart. Log confirmed activation as success, unverified status as a warning, and failed exports as errors.
+- Include pending mount and share states in System Status. Failed or timed-out API refreshes mark cached live status unknown and disable stale-state actions until a successful refresh.
+- Match the local Compose image tag to VERSION (1.5.3). Pin the actual previous container image before updating, validate the backup, recover after failed stop or backup, and restore config after a failed start or health check. Retain the failed configuration for diagnosis.
+- Add backend, frontend and simulated Docker update regression tests to Verify; refresh documentation and the example-data screenshot.
+
 ## 1.5.2 - Source discovery and status accuracy
 
 - Browse SMB disk shares using entered credentials and verify directory access before offering a source.

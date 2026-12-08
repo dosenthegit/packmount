@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: packmount:1.5.0
+    image: packmount:1.5.3
     container_name: packmount
     restart: unless-stopped
     stop_grace_period: 120s

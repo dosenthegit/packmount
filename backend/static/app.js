@@ -2,7 +2,7 @@
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const byId = id => document.getElementById(id);
-const state = { authenticated:false, page:'overview', mounts:[], shares:[], logs:[], system:{}, settings:null, editMount:null, editShare:null, busy:false, refreshing:false, path:null, pathParent:null };
+const state = { authenticated:false, sessionEpoch:0, snapshotValid:false, lastSuccessfulRefresh:null, page:'overview', mounts:[], shares:[], logs:[], system:{}, settings:null, editMount:null, editShare:null, busy:false, refreshing:false, path:null, pathParent:null };
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const val = id => byId(id).value;
 const checked = id => byId(id).checked;
@@ -51,7 +51,7 @@ async function perform(button,fn) {
   finally {state.busy=false;if(button?.isConnected){button.disabled=false;button.innerHTML=original;}}
 }
 function showLogin(){
-  state.authenticated=false;state.mounts=[];state.shares=[];state.logs=[];state.system={};state.settings=null;state.editMount=null;state.editShare=null;
+  state.sessionEpoch++;state.snapshotValid=false;state.lastSuccessfulRefresh=null;state.authenticated=false;state.mounts=[];state.shares=[];state.logs=[];state.system={};state.settings=null;state.editMount=null;state.editShare=null;
   byId('appShell').hidden=true;byId('loginBackdrop').hidden=false;
   ['loginPassword','sourcePassword','smbPassword','webhookUrl','currentPassword','newPassword','confirmPassword','backupPassword','restorePassword','newToken'].forEach(id=>set(id,''));
   ['mountForm','shareForm','settingsForm','passwordForm','logFilterForm'].forEach(id=>byId(id).reset());
@@ -59,7 +59,7 @@ function showLogin(){
   ['overviewMounts','overviewShares','activityList','mountRows','shareList','logRows','clientList','diagnosticsResult','dialogBody','directoryList'].forEach(id=>byId(id).textContent='');
   for(const id of ['pathDialog','actionDialog']){if(byId(id).open)byId(id).close();}
 }
-function hideLogin(){state.authenticated=true;byId('loginBackdrop').hidden=true;byId('appShell').hidden=false;}
+function hideLogin(){state.sessionEpoch++;state.authenticated=true;byId('loginBackdrop').hidden=true;byId('appShell').hidden=false;}
 function applyTheme(mode){
   const selected=['auto','dark','light'].includes(mode)?mode:'auto';
   byId('themeSelect').value=selected;document.documentElement.dataset.theme=selected==='auto'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):selected;
@@ -73,13 +73,13 @@ function statusClass(status){
   const key=String(status||'Unknown').trim().toUpperCase();
   if(['OK','MOUNTED','ACTIVE','OPERATIONAL','SUCCESS'].includes(key))return 'ok';
   if(['ERROR','UNREACHABLE','RETRY LIMIT REACHED','FAILED','CRITICAL','FATAL'].includes(key))return 'bad';
-  if(['UNKNOWN','CHECKING','MOUNTING','WAITING','RECONNECTING','STOPPING','SUSPENDED','WARN','WARNING'].includes(key))return 'warn';
+  if(['UNKNOWN','CHECKING','MOUNTING','WAITING','RECONNECTING','STOPPING','SUSPENDED','CREATED','WARN','WARNING'].includes(key))return 'warn';
   return ['INFO','DEBUG','NOTICE'].includes(key)?'info':'neutral';
 }
 function activityClass(log){
   const level=String(log.level||'').trim().toUpperCase();
   if(['ERROR','CRITICAL','FATAL','WARN','WARNING','SUCCESS'].includes(level))return statusClass(level);
-  if(level==='INFO'&&/^(Mounted |Mount recovered:|Enabled (SMB|NFS) share |RAR archive validation passed|Webhook test delivered)/i.test(log.message||''))return 'ok';
+  if(level==='INFO'&&/^(Mounted |Mount recovered:|(?:Enabled|Restarted|Updated) (SMB|NFS) share |RAR archive validation passed|Webhook test delivered)/i.test(log.message||''))return 'ok';
   return statusClass(level);
 }
 function badge(status){return `<span class="status ${statusClass(status)}">${escapeHtml(status||'Unknown')}</span>`;}
@@ -90,26 +90,50 @@ function storage(m,compact=false){
   return `<div class="progress-track" role="img" aria-label="${percent}% used"><span style="width:${percent}%"></span></div><small>${escapeHtml(formatBytes(m.free_bytes))} free${compact?'':` / ${escapeHtml(formatBytes(m.total_bytes))}`}</small>`;
 }
 function healthList(health){return Object.entries(health||{}).map(([name,value])=>`<div class="health-row"><span>${escapeHtml(name==='FUSE'?'FUSE / rar2fs':name==='SMB'?'Samba (SMB)':name==='NFS'?'NFS server':name)}</span>${badge(value)}</div>`).join('')||'<p class="empty">No service information.</p>';}
+function systemStatus(health,mounts,shares,valid){
+  if(!valid)return {kind:'warn',detail:'Current status unavailable'};
+  const values=Object.values(health||{}), statuses=[...values,...mounts.map(m=>m.status),...shares.map(s=>s.status)];
+  if(statuses.some(v=>statusClass(v)==='bad'))return {kind:'bad',detail:'Issues detected'};
+  if(!['API','FUSE','SMB','NFS'].every(k=>Object.hasOwn(health||{},k))||statuses.some(v=>!['OK','Mounted','Active','Operational','Stopped','Disabled'].includes(v)))return {kind:'warn',detail:'Status pending or unverified'};
+  return {kind:'ok',detail:'All enabled services operational'};
+}
+function renderSystemStatus(health){
+  const button=byId('systemStatusBtn');
+  const result=systemStatus(health,state.mounts,state.shares,state.snapshotValid);
+  for(const kind of ['ok','bad','warn'])button.classList.toggle(kind,kind===result.kind);
+  button.title=`${result.detail}. Open Settings to view service status.`;
+  button.setAttribute('aria-label',`System Status: ${result.detail}. Open Settings to view service status.`);
+}
+function invalidateSnapshot(){
+  if(!state.authenticated)return;
+  state.snapshotValid=false;
+  state.mounts=state.mounts.map(m=>({...m,status:'Unknown',health:'Unknown',mounted:false,total_bytes:null,free_bytes:null,checked_at:null,mounted_since:null,next_retry_at:null,last_error:null}));
+  state.shares=state.shares.map(s=>({...s,status:'Unknown',last_error:null}));
+  state.system={...state.system,health:Object.fromEntries([...new Set(['API','FUSE','SMB','NFS',...Object.keys(state.system.health||{})])].map(k=>[k,'Unknown']))};
+  renderOverview();renderMounts();renderShares();
+}
+function shareResultToast(result){
+  const returned=result?.item;
+  const item=returned&&(state.shares.find(s=>s.id===returned.id)||returned);
+  if(!item||!state.snapshotValid){toast('Share configuration saved; status unavailable',true);return;}
+  const expected=item.enabled?'Active':'Disabled';
+  if(item.status===expected){toast(item.enabled?'Share active':'Share disabled');return;}
+  toast(`Share configuration saved, but status is ${item.status||'Unknown'}. ${item.last_error||'Export not verified.'}`,true);
+}
 function renderOverview(){
   const mounted=state.mounts.filter(m=>m.status==='Mounted').length, stopped=state.mounts.filter(m=>m.status==='Stopped').length;
   const active=state.shares.filter(s=>s.status==='Active'), errors=state.mounts.filter(m=>errorStates.has(m.status)).length+state.shares.filter(s=>s.status==='Error').length;
-  byId('mountedCount').textContent=mounted;byId('stoppedCount').textContent=stopped;byId('shareCount').textContent=active.length;
-  byId('shareBreakdown').textContent=`${active.filter(s=>s.share_type==='smb').length} SMB / ${active.filter(s=>s.share_type==='nfs').length} NFS`;
-  byId('errorCount').textContent=errors;byId('errorCount').classList.toggle('has-errors',errors>0);
-  const health=state.system.health||{};const systemButton=byId('systemStatusBtn');const values=Object.values(health);const unhealthy=values.includes('Error')||errors>0;const warning=!unhealthy&&values.some(v=>['WARN','WARNING','Checking','Unknown'].includes(v));
-  if(systemButton){
-    systemButton.classList.toggle('ok',!unhealthy&&!warning&&!!values.length);
-    systemButton.classList.toggle('bad',unhealthy);
-    systemButton.classList.toggle('warn',warning);
-    const detail=unhealthy?'Issues detected':warning||!values.length?'Status pending':'All enabled services operational';
-    systemButton.title=`${detail}. Open Settings to view service status.`;
-    systemButton.setAttribute('aria-label',`System Status: ${detail}. Open Settings to view service status.`);
-  }
-  byId('overviewMounts').innerHTML=state.mounts.slice(0,6).map(m=>`<div class="overview-row"><div class="item-name"><strong>${escapeHtml(m.mount_name)}</strong><small>${escapeHtml(sourceType(m.source_type))}${m.mount_group?' &middot; '+escapeHtml(m.mount_group):''} &middot; ${escapeHtml(m.source_path)}</small></div><div class="storage-mini">${storage(m,true)}</div>${badge(m.status)}</div>`).join('')||'<p class="empty">No mounts configured. Add a source to get started.</p>';
+  const available=state.snapshotValid;
+  for(const id of ['mountedCount','stoppedCount','shareCount','errorCount'])byId(id).classList.toggle('status-unavailable',!available);
+  byId('mountedCount').textContent=available?mounted:'--';byId('stoppedCount').textContent=available?stopped:'--';byId('shareCount').textContent=available?active.length:'--';
+  byId('shareBreakdown').textContent=available?`${active.filter(s=>s.share_type==='smb').length} SMB / ${active.filter(s=>s.share_type==='nfs').length} NFS`:'Status unavailable';
+  byId('errorCount').textContent=available?errors:'--';byId('errorCount').classList.toggle('has-errors',available&&errors>0);
+  const health=state.system.health||{};renderSystemStatus(health);
+  byId('overviewMounts').innerHTML=state.mounts.slice(0,6).map(m=>`<div class="overview-row"><div class="item-name"><strong>${escapeHtml(m.mount_name)}</strong><small>${escapeHtml(sourceType(m.source_type))}${m.mount_group?' &middot; '+escapeHtml(m.mount_group):''} &middot; ${escapeHtml(m.source_path)}</small></div><div class="storage-mini">${storage(m,true)}</div>${badge(m.status)}</div>`).join('')||(available?'<p class="empty">No mounts configured. Add a source to get started.</p>':'<p class="empty">Mount status unavailable.</p>');
   byId('systemHealthList').innerHTML=healthList(health);
-  byId('overviewShares').innerHTML=state.shares.slice(0,5).map(s=>`<div class="share-summary-row"><div class="item-name"><strong>${escapeHtml(s.share_name)}</strong><small>${escapeHtml(s.share_type.toUpperCase())} &middot; ${s.permission==='rw'?'Read/write':'Read-only'} &middot; ${escapeHtml(s.path)}</small></div>${badge(s.status)}</div>`).join('')||'<p class="empty">No shares configured.</p>';
+  byId('overviewShares').innerHTML=state.shares.slice(0,5).map(s=>`<div class="share-summary-row"><div class="item-name"><strong>${escapeHtml(s.share_name)}</strong><small>${escapeHtml(s.share_type.toUpperCase())} &middot; ${s.permission==='rw'?'Read/write':'Read-only'} &middot; ${escapeHtml(s.path)}</small></div>${badge(s.status)}</div>`).join('')||(available?'<p class="empty">No shares configured.</p>':'<p class="empty">Share status unavailable.</p>');
   byId('activityList').innerHTML=state.logs.slice(0,5).map(l=>`<div class="activity-row"><span class="event-dot ${activityClass(l)}" title="${escapeHtml(l.level||'Unknown')}" aria-label="${escapeHtml(l.level||'Unknown')}"></span><span class="event-message">${escapeHtml(l.message)}</span><time title="${escapeHtml(formatDate(l.created_at))}">${escapeHtml(formatTime(l.created_at))}</time></div>`).join('')||'<p class="empty">No events yet.</p>';
-  byId('lastRefreshed').textContent=`Last refreshed ${new Date().toLocaleTimeString()} | Capacity and health are sampled; end-to-end client reads are not tested.`;
+  byId('lastRefreshed').textContent=available?`Last refreshed ${new Date(state.lastSuccessfulRefresh).toLocaleTimeString()} | Capacity and health are sampled; end-to-end client reads are not tested.`:`Current status unavailable - API refresh failed. ${state.lastSuccessfulRefresh?'Last successful refresh: '+new Date(state.lastSuccessfulRefresh).toLocaleTimeString():'No successful refresh yet.'}`;
   byId('settingsHealth').innerHTML=healthList(health);byId('sambaStatus').innerHTML=badge(health.SMB||'Unknown');byId('nfsStatus').innerHTML=badge(health.NFS||'Unknown');byId('installedVersion').textContent=`Installed version: ${state.system.version||'Unknown'}`;
 }
 function groupOptions(){
@@ -125,9 +149,9 @@ function mountButton(id,action,label,disabled=false,danger=false){return `<butto
 function renderMounts(){
   const group=val('groupFilter'), selected=state.mounts.filter(m=>group==='*'||(m.mount_group||'')===group);
   byId('mountSummary').textContent=`${selected.length} of ${state.mounts.length} registered mounts`;
-  $$('[data-bulk]').forEach(b=>{b.disabled=selected.length===0;b.textContent=`${b.dataset.bulk[0].toUpperCase()+b.dataset.bulk.slice(1)} ${group==='*'?'all':'group'}`;});
+  $$('[data-bulk]').forEach(b=>{b.disabled=!state.snapshotValid||selected.length===0;b.textContent=`${b.dataset.bulk[0].toUpperCase()+b.dataset.bulk.slice(1)} ${group==='*'?'all':'group'}`;});
   byId('mountRows').innerHTML=selected.map(m=>{
-    const id=m.id,isBusy=busyStates.has(m.status),isActive=m.status==='Mounted';
+    const id=m.id,isBusy=!state.snapshotValid||busyStates.has(m.status),isActive=m.status==='Mounted';
     const retry=m.next_retry_at?`Next attempt ${formatDate(m.next_retry_at*1000)}`:m.status==='Retry limit reached'?'Automatic attempt limit reached':'';
     return `<article class="mount-card"><div class="mount-card-head"><div class="item-name"><strong>${escapeHtml(m.mount_name)}</strong><small>${escapeHtml(sourceType(m.source_type))} &middot; ${escapeHtml(m.mount_group||'Ungrouped')} &middot; ${escapeHtml(m.source_path)}</small></div>${badge(m.status)}</div>
       ${m.last_error?`<p class="mount-error">${escapeHtml(m.last_error)}</p>`:''}
@@ -137,22 +161,39 @@ function renderMounts(){
 }
 function mountChoices(selected){
   const select=byId('sharePath'); const current=selected??select.value;
-  select.innerHTML='<option value="">Select mounted folder</option>'+state.mounts.map(m=>`<option value="${escapeHtml(m.mount_to)}" ${m.status!=='Mounted'&&m.mount_to!==current?'disabled':''}>${escapeHtml(m.mount_name)} (${escapeHtml(m.status)}) &mdash; ${escapeHtml(m.mount_to)}</option>`).join('');
-  select.value=[...select.options].some(o=>o.value===current)?current:'';
+  select.innerHTML='<option value="">Select mounted folder</option>'+state.mounts.map(m=>`<option value="${escapeHtml(m.mount_to)}" ${m.status!=='Mounted'&&!(state.editShare&&m.mount_to===current)?'disabled':''}>${escapeHtml(m.mount_name)} (${escapeHtml(m.status)}) &mdash; ${escapeHtml(m.mount_to)}</option>`).join('');
+  select.value=[...select.options].some(o=>o.value===current&&(state.editShare||state.mounts.some(m=>m.mount_to===current&&m.status==='Mounted')))?current:'';
 }
 function renderShares(){
-  byId('shareList').innerHTML=state.shares.map(s=>`<article class="share-card"><div class="share-card-head"><div class="item-name"><strong>${escapeHtml(s.share_name)} &middot; ${escapeHtml(s.share_type.toUpperCase())}</strong><small>${escapeHtml(s.path)} &middot; ${s.permission==='rw'?'Read/write':'Read-only'} &middot; ${s.allow_network?'Network access':'Local only'}</small><small>Clients: ${escapeHtml(s.allowed_clients||(!s.allow_network?'Localhost':'Not restricted'))}${s.share_type==='smb'&&s.allow_guest?' &middot; Guest enabled':''}</small></div>${badge(s.status)}</div>${s.last_error?`<p class="mount-error">${escapeHtml(s.last_error)}</p>`:''}<div class="share-actions">${['edit','copy','restart','toggle','delete'].map(a=>`<button class="${a==='delete'?'danger-btn':'secondary-btn'}" data-share-action="${a}" data-id="${escapeHtml(s.id)}" ${a==='restart'&&s.status!=='Active'?'disabled':''}>${({edit:'Edit',copy:'Copy address',restart:'Restart',toggle:s.enabled?'Disable':'Enable',delete:'Delete'})[a]}</button>`).join('')}</div></article>`).join('')||'<p class="empty">No shares configured.</p>';
-  if(byId('shareForm').hidden) mountChoices();
+  byId('shareList').innerHTML=state.shares.map(s=>`<article class="share-card"><div class="share-card-head"><div class="item-name"><strong>${escapeHtml(s.share_name)} &middot; ${escapeHtml(s.share_type.toUpperCase())}</strong><small>${escapeHtml(s.path)} &middot; ${s.permission==='rw'?'Read/write':'Read-only'} &middot; ${s.allow_network?'Network access':'Local only'}</small><small>Clients: ${escapeHtml(s.allowed_clients||(!s.allow_network?'Localhost':'Not restricted'))}${s.share_type==='smb'&&s.allow_guest?' &middot; Guest enabled':''}</small></div>${badge(s.status)}</div>${s.last_error?`<p class="mount-error">${escapeHtml(s.last_error)}</p>`:''}<div class="share-actions">${['edit','copy','restart','toggle','delete'].map(a=>`<button class="${a==='delete'?'danger-btn':'secondary-btn'}" data-share-action="${a}" data-id="${escapeHtml(s.id)}" ${(!state.snapshotValid&&a!=='copy')||(a==='restart'&&s.status!=='Active')?'disabled':''}>${({edit:'Edit',copy:'Copy address',restart:'Restart',toggle:s.enabled?'Disable':'Enable',delete:'Delete'})[a]}</button>`).join('')}</div></article>`).join('')||'<p class="empty">No shares configured.</p>';
+  if(byId('shareForm').hidden||!state.editShare) mountChoices();
 }
 async function refreshAll(){
-  if(!state.authenticated||state.refreshing)return;
-  state.refreshing=true;
-  try{
-    const [mounts,shares,logs,system]=await Promise.all([api('/api/mounts'),api('/api/shares'),api('/api/logs?limit=5'),api('/api/system')]);
+  if(!state.authenticated)return;
+  if(state.refreshPromise){
+    try{await state.refreshPromise;}catch(_){}
     if(!state.authenticated)return;
-    state.mounts=mounts.items||[];state.shares=shares.items||[];state.logs=logs.items||[];state.system=system;
+    if(state.refreshPromise)return refreshAll();
+  }
+  state.refreshing=true;
+  const pending=fetchSnapshot();state.refreshPromise=pending;
+  try{await pending;}finally{if(state.refreshPromise===pending){state.refreshPromise=null;state.refreshing=false;}}
+}
+async function fetchSnapshot(){
+  const epoch=state.sessionEpoch, controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),20000);
+  try{
+    const options={signal:controller.signal};
+    const [mounts,shares,logs,system]=await Promise.all([api('/api/mounts',options),api('/api/shares',options),api('/api/logs?limit=5',options),api('/api/system',options)]);
+    if(!state.authenticated||epoch!==state.sessionEpoch)return;
+    if(!Array.isArray(mounts.items)||!Array.isArray(shares.items)||!Array.isArray(logs.items)||!system.health||typeof system.health!=='object'||Array.isArray(system.health))throw new Error('Invalid status response');
+    state.mounts=mounts.items;state.shares=shares.items;state.logs=logs.items;state.system=system;
+    state.snapshotValid=true;state.lastSuccessfulRefresh=Date.now();
     groupOptions();renderOverview();renderMounts();renderShares();
-  }finally{state.refreshing=false;}
+  }catch(err){
+    if(state.authenticated&&epoch===state.sessionEpoch)invalidateSnapshot();
+    throw err;
+  }finally{clearTimeout(timer);controller.abort();}
 }
 async function navigate(page){
   if(!['overview','mounts','shares','settings','logs'].includes(page)||!state.authenticated)return;
@@ -163,7 +204,7 @@ async function navigate(page){
   $$('.nav-item').forEach(b=>{const active=b.dataset.section===page;b.classList.toggle('active',active);if(active)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current');});
   byId('pageTitle').textContent=page[0].toUpperCase()+page.slice(1);
   window.scrollTo({top:0});
-  try{if(page==='settings')await loadSettings();else if(page==='logs')await loadLogs();else await refreshAll();}catch(err){toast(err.message,true);}
+  try{if(page==='settings'){await loadSettings();await refreshAll();}else if(page==='logs')await loadLogs();else await refreshAll();}catch(err){toast(err.message,true);}
 }
 function sourceFields(){
   const type=val('sourceType');byId('browseBtn').hidden=false;
@@ -238,15 +279,16 @@ function showClients(result){
 const settingFields={retry_seconds:'retrySeconds',log_limit:'logLimit',startup_delay:'defaultDelay',mount_timeout:'defaultTimeout',retry_limit:'defaultRetryLimit',session_max_age:'sessionMaxAge',smb_min_protocol:'smbMinProtocol',smb_username:'smbUsername'};
 const settingChecks={default_read_only:'defaultReadOnly',default_automount:'defaultAutomount',samba_enabled:'sambaEnabled',nfs_enabled:'nfsEnabled',webhook_enabled:'webhookEnabled'};
 async function loadSettings(){
-  const settings=await api('/api/settings');state.settings=settings;
+  let settings;try{settings=await api('/api/settings');}catch(err){invalidateSnapshot();throw err;}state.settings=settings;
   for(const [key,id] of Object.entries(settingFields))set(id,settings[key]);for(const [key,id] of Object.entries(settingChecks))setCheck(id,settings[key]);
   set('allowedRoots',(settings.allowed_local_roots||[]).join('\n'));set('smbPassword','');set('webhookUrl','');
   byId('trustedRoots').textContent='Trusted host roots: '+(settings.trusted_local_roots||[]).join(', ');
   byId('webhookConfigured').textContent=settings.webhook_configured?'A URL is configured. Leave blank to keep it.':'No webhook URL configured.';
   byId('tokenState').textContent=settings.monitoring_token_configured?'A monitoring token is configured.':'No monitoring token configured.';
   byId('revokeToken').disabled=!settings.monitoring_token_configured;
-  byId('sambaStatus').innerHTML=badge(settings.health?.SMB||'Unknown');byId('nfsStatus').innerHTML=badge(settings.health?.NFS||'Unknown');
-  byId('settingsHealth').innerHTML=healthList(settings.health);byId('installedVersion').textContent=`Installed version: ${settings.version||state.system.version||'Unknown'}`;
+  const serviceHealth=state.snapshotValid?settings.health:Object.fromEntries(['API','FUSE','SMB','NFS'].map(k=>[k,'Unknown']));
+  byId('sambaStatus').innerHTML=badge(serviceHealth?.SMB||'Unknown');byId('nfsStatus').innerHTML=badge(serviceHealth?.NFS||'Unknown');
+  byId('settingsHealth').innerHTML=healthList(serviceHealth);byId('installedVersion').textContent=`Installed version: ${settings.version||state.system.version||'Unknown'}`;
 }
 function settingsPayload(){
   const result={};for(const [key,id] of Object.entries(settingFields))result[key]=byId(id).type==='number'?Number(val(id)):val(id).trim();for(const [key,id] of Object.entries(settingChecks))result[key]=checked(id);
@@ -298,8 +340,8 @@ function bind(){
   byId('selectPathBtn').onclick=()=>{set('sourcePath',state.path);byId('pathDialog').close();};
   byId('closeActionDialog').onclick=()=>{byId('actionDialog').close();byId('dialogBody').textContent='';};
   byId('addShareBtn').onclick=()=>openShareForm();byId('cancelShare').onclick=closeShareForm;byId('shareType').onchange=shareFields;
-  byId('shareForm').onsubmit=e=>{e.preventDefault();perform(e.submitter,async()=>{const payload=sharePayload();if(!payload.path)throw new Error('Select a mounted folder');if(state.editShare)await put(shareUrl(state.editShare),payload);else await post('/api/shares',payload);closeShareForm();await refreshAll();toast('Share saved');});};
-  byId('shareList').onclick=e=>{const b=e.target.closest('[data-share-action]');if(!b||state.busy)return;const s=state.shares.find(x=>x.id===b.dataset.id);if(!s)return;const action=b.dataset.shareAction;if(action==='edit'){openShareForm(s);return;}if(action==='copy'){const host=location.hostname.includes(':')?`[${location.hostname.replace(/^\[|\]$/g,'')}]`:location.hostname;copyText(s.share_type==='smb'?`//${host}/${s.share_name}`:`${host}:${s.path}`);return;}perform(b,async()=>{if((action==='delete'||action==='restart'||(action==='toggle'&&s.enabled))&&!confirm(`${action==='toggle'?'Disable':action[0].toUpperCase()+action.slice(1)} ${s.share_name}? Active clients may be disconnected.`))return;if(action==='delete')await remove(shareUrl(s.id));else await post(shareUrl(s.id)+'/'+action);await refreshAll();toast('Share updated');});};
+  byId('shareForm').onsubmit=e=>{e.preventDefault();perform(e.submitter,async()=>{const payload=sharePayload();if(!payload.path)throw new Error('Select a mounted folder');let result;try{result=state.editShare?await put(shareUrl(state.editShare),payload):await post('/api/shares',payload);closeShareForm();}finally{await refreshAll();}shareResultToast(result);});};
+  byId('shareList').onclick=e=>{const b=e.target.closest('[data-share-action]');if(!b||state.busy)return;const s=state.shares.find(x=>x.id===b.dataset.id);if(!s)return;const action=b.dataset.shareAction;if(action==='edit'){openShareForm(s);return;}if(action==='copy'){const host=location.hostname.includes(':')?`[${location.hostname.replace(/^\[|\]$/g,'')}]`:location.hostname;copyText(s.share_type==='smb'?`//${host}/${s.share_name}`:`${host}:${s.path}`);return;}perform(b,async()=>{if((action==='delete'||action==='restart'||(action==='toggle'&&s.enabled))&&!confirm(`${action==='toggle'?'Disable':action[0].toUpperCase()+action.slice(1)} ${s.share_name}? Active clients may be disconnected.`))return;let result;try{result=action==='delete'?await remove(shareUrl(s.id)):await post(shareUrl(s.id)+'/'+action);}finally{await refreshAll();}if(action==='delete')toast('Share removed');else shareResultToast(result);});};
   byId('refreshClients').onclick=e=>perform(e.currentTarget,async()=>showClients(await api('/api/shares/clients')));
   byId('reloadSettings').onclick=e=>perform(e.currentTarget,async()=>{if(confirm('Reload saved settings and discard unsaved changes?'))await loadSettings();});
   byId('settingsForm').onsubmit=e=>{e.preventDefault();perform(e.submitter,async()=>{const payload=settingsPayload();if(!confirm('Apply settings? Service or credential changes may interrupt clients.'))return;await put('/api/settings',payload);await loadSettings();await refreshAll();toast('Settings saved');});};
@@ -318,6 +360,8 @@ function bind(){
 }
 document.addEventListener('DOMContentLoaded',async()=>{
   bind();let theme='auto';try{theme=localStorage.getItem('packmount-theme')||'auto';}catch(_){}applyTheme(theme);
-  try{await api('/api/me');hideLogin();await refreshAll();}catch(_){showLogin();}
+  try{await api('/api/me');hideLogin();}catch(_){showLogin();}
+  if(state.authenticated)try{await refreshAll();}catch(err){toast(err.message,true);}
+  window.addEventListener('offline',()=>invalidateSnapshot());
   setInterval(()=>{if(state.authenticated&&!state.busy&&!state.refreshing){refreshAll().catch(err=>toast(err.message,true));if(state.page==='logs'&&checked('logAutoRefresh'))loadLogs().catch(err=>toast(err.message,true));}},10000);
 });

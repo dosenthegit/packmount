@@ -21,6 +21,27 @@ Linux, Docker Engine, Compose v2, `/dev/fuse` and appropriate CIFS/NFS kernel su
 ```bash
 git clone https://github.com/dosenthegit/PackMount.git
 cd PackMount
+```
+
+### Host dependencies
+
+The included [host setup helper](scripts/install-dependencies.sh) supports Ubuntu/Debian, Fedora/RHEL-family and Alpine Linux. It installs host dependencies (FUSE, CIFS and NFS tools, plus Docker Engine and Compose v2 where needed), enables Docker and checks kernel modules and RPC/NFS port conflicts. Some distribution derivatives may require manual Docker installation.
+
+```bash
+# Check host prerequisites without making changes
+sudo bash scripts/install-dependencies.sh --check-only
+
+# Install missing host dependencies and prepare Docker
+sudo bash scripts/install-dependencies.sh
+```
+
+If the host is already prepared, the installation step can be skipped. For an RPC port conflict, review the diagnostics first. The optional `--disable-host-rpcbind` flag requires interactive confirmation and refuses to disable rpcbind if host NFS usage or configuration is detected. Do not use it if other RPC services depend on rpcbind.
+
+The helper does not configure persistent mount propagation; follow the deployment steps below.
+
+### Deploy
+
+```bash
 cp .env.example .env
 nano .env
 mkdir -p config data mounts
@@ -67,4 +88,4 @@ curl -fsS http://localhost:8080/api/health
 
 Use Settings to download or restore configuration backups. Backups contain sensitive credentials and keys; use password protection and secure storage. They do not include archive contents or `.env`. Use a monitoring token for external read-only checks. Disable unused services and port mappings. Verify actual SMB/NFS client access on your Linux host before production use.
 
-[Operations](docs/OPERATIONS.md) · [Configuration](docs/CONFIGURATION.md) · [Validation](docs/VALIDATION.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/d0sn/packmount)
+[Operations](docs/OPERATIONS.md) · [Configuration](docs/CONFIGURATION.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/d0sn/packmount)

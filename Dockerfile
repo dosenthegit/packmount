@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /tmp/build
+COPY scripts/write-third-party-notices.sh /usr/local/bin/write-third-party-notices
 RUN set -eux; \
     wget -nv --tries=3 --timeout=30 -O unrar.tar.gz "https://www.rarlab.com/rar/unrarsrc-${UNRAR_VERSION}.tar.gz"; \
     tar xzf unrar.tar.gz; \
@@ -38,6 +39,8 @@ RUN set -eux; \
     make install; \
     ldconfig; \
     rar2fs --version; \
+    mkdir -p /tmp/build/third-party-notices; \
+    /bin/bash /usr/local/bin/write-third-party-notices /tmp/build/third-party-notices; \
     cd /; \
     rm -rf /tmp/build; \
     grep -q '^user_allow_other' /etc/fuse.conf || echo 'user_allow_other' >> /etc/fuse.conf
@@ -53,8 +56,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /usr/local/bin/rar2fs /usr/local/bin/rar2fs
 COPY --from=builder /usr/local/bin/unrar /usr/local/bin/unrar
 COPY --from=builder /usr/local/lib/libunrar.so /usr/local/lib/libunrar.so
+COPY --from=builder /tmp/build/third-party-notices/ /usr/share/doc/packmount/licenses/
+COPY THIRD_PARTY_NOTICES.md /usr/share/doc/packmount/THIRD_PARTY_NOTICES.md
 RUN ldconfig && rar2fs --version && (grep -q '^user_allow_other' /etc/fuse.conf || echo user_allow_other >> /etc/fuse.conf)
 WORKDIR /app
+COPY LICENSE /usr/share/doc/packmount/LICENSE
 COPY backend/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY backend /app

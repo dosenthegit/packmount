@@ -88,4 +88,4 @@ curl -fsS http://localhost:8080/api/health
 
 Use Settings to download or restore configuration backups. Backups contain sensitive credentials and keys; use password protection and secure storage. They do not include archive contents or `.env`. Use a monitoring token for external read-only checks. Disable unused services and port mappings. Verify actual SMB/NFS client access on your Linux host before production use.
 
-[Operations](docs/OPERATIONS.md) · [Configuration](docs/CONFIGURATION.md) · [Changelog](CHANGELOG.md) · [Docker Hub](https://hub.docker.com/r/d0sn/packmount)
+[Operations](docs/OPERATIONS.md) · [Configuration](docs/CONFIGURATION.md) · [Changelog](CHANGELOG.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [MIT License](LICENSE) · [Docker Hub](https://hub.docker.com/r/d0sn/packmount)
